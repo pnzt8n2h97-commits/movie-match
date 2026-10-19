@@ -1,0 +1,13 @@
+{
+  "outputDirectory": "public",
+  "rewrites": [
+    { "source": "/match", "destination": "/index.html" },
+    { "source": "/match/new", "destination": "/api" },
+    { "source": "/match/:room/join", "destination": "/api" },
+    { "source": "/match/:room/swipe", "destination": "/api" },
+    { "source": "/match/:room/poll", "destination": "/api" },
+    { "source": "/match/:room/fresh", "destination": "/api" },
+    { "source": "/match/:room/pick", "destination": "/api" },
+    { "source": "/match/:room", "destination": "/api" }
+  ]
+}
