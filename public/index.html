@@ -116,9 +116,9 @@
   .match-burst .burst-msg { text-align:center; font-family:"Pacifico","Brush Script MT",cursive; font-size:clamp(2.4rem,11vw,3.6rem); line-height:1.2; color:#ff4f6d;
     background:linear-gradient(135deg,#fd267a,#ff6036 60%,#ffd23f); -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent;
     filter:drop-shadow(0 4px 16px rgba(253,38,122,.35)); padding:0 12px; transform:scale(0); opacity:0; }
-  .match-burst .burst-msg small { display:block; font-family:"Sora",system-ui,sans-serif; font-size:1rem; font-weight:700; -webkit-text-fill-color:#21262e; color:#21262e; margin-top:6px; }
+  .match-burst .burst-msg small { display:block; font-family:"Sora",system-ui,sans-serif; font-size:1rem; font-weight:700; -webkit-text-fill-color:#fff; color:#fff; margin-top:6px; text-shadow:0 2px 12px rgba(0,0,0,.5); }
   .match-burst .petal { position:absolute; left:50%; top:50%; width:10px; height:10px; border-radius:50%; }
-  .match-burst .wash { position:absolute; inset:0; background:rgba(255,255,255,.82); }
+  .match-burst .wash { position:absolute; inset:0; background:rgba(24,16,32,.78); }
   @media (prefers-reduced-motion:no-preference) {
     .match-burst .burst-msg { animation:burstIn .5s cubic-bezier(.34,1.56,.64,1) forwards; }
     .match-burst .petal { animation:petalFly .8s ease-out forwards; }
@@ -127,6 +127,11 @@
   }
   @media (prefers-reduced-motion:reduce) { .match-burst .burst-msg { transform:rotate(-4deg); opacity:1; } }
   .pick-tag.fy-match { font-size:clamp(1.9rem, 9vw, 2.5rem); line-height:1.2; margin:0; transform:rotate(-4deg); }
+  /* Pick card: sized so the card, caption and buttons all fit on one phone screen, and never wider than it */
+  #pickCard { width:100%; display:grid; justify-items:center; }
+  #pickScreen .t-stack { --h:clamp(280px, calc(100dvh - 400px), 600px); height:var(--h); width:min(100%, calc(var(--h) * 2 / 3)); }
+  .spinner { width:34px; height:34px; border-radius:50%; border:4px solid rgba(0,0,0,.1); border-top-color:#fd267a; }
+  @media (prefers-reduced-motion:no-preference) { .spinner { animation:spin .8s linear infinite; } @keyframes spin { to { transform:rotate(360deg); } } }
   .confetti { position:fixed; inset:0; z-index:190; pointer-events:none; overflow:hidden; }
   .confetti i { position:absolute; top:-16px; width:9px; height:14px; border-radius:2px; opacity:0; }
   @media (prefers-reduced-motion:no-preference) {
@@ -233,7 +238,12 @@ const esc = (s) => String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g
 const reduceMotion = () => window.matchMedia("(prefers-reduced-motion:reduce)").matches;
 
 let roomCode = "", playerId = "", myName = "", deck = [], idx = 0;
-let matched = [], pollTimer = null, lastTs = 0, polling = false, busy = false, partnerDone = false, deckVer = 0;
+let matched = [], pollTimer = null, lastTs = 0, polling = false, busy = false, deckVer = 0, partnerName = "", noticeUntil = 0;
+const byId = (id) => deck.find((d) => String(d.id) === String(id));
+
+/* Remember the seat for this tab, so a refresh puts you back in your room */
+const saveSession = () => { try { sessionStorage.setItem("mm", JSON.stringify({ code: roomCode, playerId, name: myName })); } catch (_) {} };
+const clearSession = () => { try { sessionStorage.removeItem("mm"); } catch (_) {} };
 
 function show(id) {
   ["homeScreen","waitScreen","swipeScreen","resultsScreen","pickScreen"].forEach((s) => { $(s).hidden = s !== id; });
@@ -272,15 +282,37 @@ $("joinBtn").addEventListener("click", async () => {
 });
 async function enter(code, name) {
   const d = await post(`/match/${code}/join`, { name });
-  roomCode = code; playerId = d.playerId; deck = d.deck || []; deckVer = d.deckVersion || 1; idx = 0; matched = []; lastTs = 0; partnerDone = false;
+  roomCode = code; playerId = d.playerId; deck = d.deck || []; deckVer = d.deckVersion || 1; idx = 0; matched = []; lastTs = 0; partnerName = d.partnerName || "";
   if (!deck.length) throw new Error("This site has no movie deck set up yet (TMDB key missing).");
-  if (d.playerCount >= 2) return startSwiping();
+  saveSession();
+  if (d.playerCount >= 2) { startSwiping(); return startPoll(); }
+  showWait(code, name);
+}
+function showWait(code, name) {
   $("waitCode").textContent = code; $("meName").textContent = name;
   const link = `${location.origin}/match?join=${code}`;
   $("waitLink").value = link;
   $("waitQR").innerHTML = `<img alt="QR code for the invite link" src="https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=0&data=${encodeURIComponent(link)}">`;
   $("partnerName").textContent = "Waiting…"; $("partnerRow").classList.remove("on");
   show("waitScreen"); startPoll();
+}
+/* Refresh or come back: take the saved seat again, at the card you were on */
+async function resume() {
+  let s = null;
+  try { s = JSON.parse(sessionStorage.getItem("mm") || "null"); } catch (_) {}
+  if (!s || !s.code || !s.playerId) return false;
+  try {
+    const d = await api(`/match/${s.code}/poll?playerId=${encodeURIComponent(s.playerId)}&v=0`);
+    if (!d.known || !d.deck) throw new Error("gone");
+    roomCode = s.code; playerId = s.playerId; myName = s.name || ""; deck = d.deck; deckVer = d.deckVersion; lastTs = 0;
+    partnerName = d.partnerName || "";
+    const done = new Set(d.mySwiped);
+    idx = 0; while (idx < deck.length && done.has(String(deck[idx].id))) idx++;
+    matched = (d.matches || []).map(byId).filter(Boolean);
+    if (d.playerCount >= 2) { startSwiping(); if (idx >= deck.length) finish(); startPoll(); }
+    else showWait(roomCode, myName);
+    return true;
+  } catch (_) { clearSession(); return false; }
 }
 $("copyBtn").addEventListener("click", async () => {
   try { await navigator.clipboard.writeText($("waitLink").value); $("copyBtn").textContent = "Copied"; setTimeout(() => ($("copyBtn").textContent = "Copy"), 1800); }
@@ -292,27 +324,35 @@ function startPoll() { if (polling) return; polling = true; loop(); }
 function stopPoll() { polling = false; clearTimeout(pollTimer); }
 async function loop() {
   if (!polling) return;
-  let wait = 1200;
+  let wait = 1500;
   try {
-    const d = await api(`/match/${roomCode}/poll?playerId=${encodeURIComponent(playerId)}&since=${lastTs}&v=${deckVer}`);
+    const d = await api(`/match/${roomCode}/poll?playerId=${encodeURIComponent(playerId)}&v=${deckVer}`);
     lastTs = d.ts || lastTs;
+    if (!polling) return;
+    if (!d.known) { leave("This room was reset. Start a new one."); return; }
     onState(d);
-  } catch (e) { if (e.status === 404) { stopPoll(); alert("This room expired."); show("homeScreen"); return; } wait = 2500; }
+  } catch (e) { if (e.status === 404) { leave("This room expired."); return; } wait = 2500; }
   pollTimer = setTimeout(loop, wait);
 }
+function leave(msg) { stopPoll(); clearSession(); roomCode = playerId = ""; deck = []; matched = []; if (msg) alert(msg); show("homeScreen"); }
 function onState(d) {
   // Either player asked for a new deck: take it (the server only sends it when it changed).
   if (d.deck && d.deckVersion && d.deckVersion !== deckVer) applyDeck(d.deck, d.deckVersion);
+  if (d.partnerName) partnerName = d.partnerName;
   if (!$("waitScreen").hidden && d.playerCount >= 2) {
-    $("partnerName").textContent = "Your friend"; $("partnerRow").classList.add("on");
+    $("partnerName").textContent = partnerName || "Your friend"; $("partnerRow").classList.add("on");
     setTimeout(startSwiping, 700);
   }
-  if (d.matches && d.matches.length > matched.length) {
-    const fresh = d.matches.filter((m) => !matched.some((x) => String(x.id) === String(m.id)));
-    matched = d.matches; pill();
+  const have = new Set(matched.map((m) => String(m.id)));
+  const fresh = (d.matches || []).filter((id) => !have.has(String(id))).map(byId).filter(Boolean);
+  if (fresh.length) {
+    matched = matched.concat(fresh); pill();
     if (!$("swipeScreen").hidden) fresh.forEach((m, i) => setTimeout(() => burst(m), i * 1400));
   }
-  if (d.playerCount >= 2 && !$("swipeScreen").hidden) $("partnerStatus").textContent = "";
+  if (!$("swipeScreen").hidden && d.playerCount >= 2 && Date.now() > noticeUntil) {
+    const who = partnerName || "Your friend";
+    $("partnerStatus").textContent = d.partnerSwipes >= deck.length ? `${who} finished the deck` : `${who} has swiped ${d.partnerSwipes} of ${deck.length}`;
+  }
 }
 
 /* Fresh deck: a new shuffled deck for both players, swipes and matches reset */
@@ -321,7 +361,7 @@ function applyDeck(newDeck, ver) {
   pill();
   if (!$("swipeScreen").hidden) render();
   else if (!$("resultsScreen").hidden || !$("pickScreen").hidden) { show("swipeScreen"); render(); }
-  if (!$("swipeScreen").hidden) $("partnerStatus").textContent = "New deck! Both of you start fresh.";
+  if (!$("swipeScreen").hidden) { $("partnerStatus").textContent = "New deck! Both of you start fresh."; noticeUntil = Date.now() + 4000; }
 }
 async function freshDeck(btn) {
   btn.disabled = true;
@@ -365,7 +405,7 @@ function answer(vote) {
   el.style.transition = reduceMotion() ? "none" : "transform .3s ease-in, opacity .3s";
   el.style.transform = `translateX(${dir * 130}%) rotate(${dir * 18}deg)`; el.style.opacity = "0";
   post(`/match/${roomCode}/swipe`, { playerId, tmdbId: String(c.id), vote }).then((d) => {
-    (d.newMatches || []).forEach((m) => { if (!matched.some((x) => String(x.id) === String(m.id))) { matched.push(m); burst(m); } });
+    if (d.matched && !matched.some((x) => String(x.id) === String(c.id))) { matched.push(c); burst(c); }
     pill();
   }).catch(() => {});
   setTimeout(() => {
@@ -417,7 +457,7 @@ $("doneBtn").addEventListener("click", finish);
 // Done (or the deck running out) lands on the pick card. Polling keeps running, so a "New shuffled deck" from the other player still arrives.
 async function finish() {
   if (!$("pickScreen").hidden || !$("resultsScreen").hidden) return;
-  try { const d = await api(`/match/${roomCode}/poll?playerId=${encodeURIComponent(playerId)}&since=0`); if (d.matches) matched = d.matches; } catch (_) {}
+  try { const d = await api(`/match/${roomCode}/poll?playerId=${encodeURIComponent(playerId)}&v=${deckVer}`); if (d.matches) matched = d.matches.map(byId).filter(Boolean); } catch (_) {}
   showPick();
 }
 const shownPicks = [];
@@ -467,7 +507,7 @@ function renderResults() {
   $("resGrid").innerHTML = matched.map((m) => `<div class="rcard"><img src="${esc(m.poster)}" alt="" loading="lazy"><div>${esc(m.title)}${m.year ? `<small>${esc(m.year)}</small>` : ""}</div></div>`).join("");
   show("resultsScreen");
 }
-$("againBtn").addEventListener("click", () => { stopPoll(); roomCode = playerId = ""; deck = []; matched = []; show("homeScreen"); });
+$("againBtn").addEventListener("click", () => leave());
 $("shareBtn").addEventListener("click", async () => {
   const text = matched.length ? `We matched on ${matched.map((m) => m.title).join(", ")}! ${location.origin}/match` : `Swipe movies with a friend: ${location.origin}/match`;
   try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); $("shareBtn").textContent = "Copied"; } } catch (_) {}
@@ -475,7 +515,7 @@ $("shareBtn").addEventListener("click", async () => {
 
 /* Invite link: /match?join=CODE */
 (() => { const c = (new URLSearchParams(location.search).get("join") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
-  if (c.length === 6) { $("joinCode").value = c; $("p2Name").focus(); } })();
+  if (c.length === 6) { $("joinCode").value = c; $("p2Name").focus(); } else resume(); })();
 </script>
 </body>
 </html>
