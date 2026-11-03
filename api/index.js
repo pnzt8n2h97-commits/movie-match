@@ -53,6 +53,8 @@ function shuffle(arr) {
 // same instant never overwrite each other (each player owns their own hash):
 //   match:CODE:deck       the deck (JSON)
 //   match:CODE:ver        deck version, bumped by /fresh
+//   match:CODE:seen       set of every title already dealt in this room, so "play again" never repeats one
+//   match:CODE:done       hash  playerId → 1, for players who finished the deck (or tapped Done)
 //   match:CODE:pickn      number of the current "Watch this tonight" pick (1, 2, ...)
 //   match:CODE:pick:N     pick number N, written once (first writer wins) so both phones get the same title
 //   match:CODE:pk         pairing key: proves a phone is in the room when two phones link up directly
@@ -84,10 +86,19 @@ function redisStore(redis) {
       return true;
     },
     async getPk(code) { return String(await redis.get(k(code, "pk")) || ""); },
+    async exists(code) { return Boolean(await redis.exists(k(code, "deck"))); },
     async getDeck(code) {
       const d = await redis.get(k(code, "deck"));
       return d ? parse(d) : null;
     },
+    async addSeen(code, ids) {
+      if (!ids.length) return;
+      await redis.sadd(k(code, "seen"), ...ids.map(String));
+      await redis.expire(k(code, "seen"), ROOM_TTL);
+    },
+    async getSeen(code) { return new Set(((await redis.smembers(k(code, "seen"))) || []).map(String)); },
+    async setDone(code, id) { await redis.hset(k(code, "done"), { [id]: 1 }); await redis.expire(k(code, "done"), ROOM_TTL); },
+    async getDone(code) { const h = await redis.hgetall(k(code, "done")); return Object.fromEntries(Object.keys(h || {}).map((id) => [id, 1])); },
     async getVer(code) { return Number(await redis.get(k(code, "ver"))) || 1; },
     async players(code) {
       const h = await redis.hgetall(k(code, "players"));
@@ -123,6 +134,7 @@ function redisStore(redis) {
     async reset(code, deck) {
       const ids = Object.keys(await this.players(code));
       const pn = await this.pickN(code);
+      await redis.del(k(code, "done"));
       if (pn) await redis.del(k(code, "pickn"), ...Array.from({ length: pn }, (_, i) => k(code, `pick:${i + 1}`)));
       await redis.set(k(code, "deck"), JSON.stringify(deck), { ex: ROOM_TTL });
       const ver = await redis.incr(k(code, "ver"));
@@ -149,7 +161,12 @@ function memoryStore() {
       return true;
     },
     async getPk(code) { const r = live(code); return r ? r.pk : ""; },
+    async exists(code) { return Boolean(live(code)); },
     async getDeck(code) { const r = live(code); return r ? r.deck : null; },
+    async addSeen(code, ids) { const r = live(code); if (r) { r.seen = r.seen || new Set(); ids.forEach((i) => r.seen.add(String(i))); } },
+    async getSeen(code) { const r = live(code); return new Set(r && r.seen || []); },
+    async setDone(code, id) { const r = live(code); if (r) (r.done = r.done || {})[id] = 1; },
+    async getDone(code) { const r = live(code); return { ...(r && r.done || {}) }; },
     async getVer(code) { const r = live(code); return r ? r.ver : 1; },
     async players(code) { const r = live(code); return r ? { ...r.players } : {}; },
     async addPlayer(code, id, name) {
@@ -167,7 +184,7 @@ function memoryStore() {
     async putPick(code, n, pick) { const r = live(code); if (!r) return false; r.picks = r.picks || {}; if (r.picks[n]) return false; r.picks[n] = pick; return true; },
     async reset(code, deck) {
       const r = live(code);
-      r.picks = {}; r.pickn = 0;
+      r.picks = {}; r.pickn = 0; r.done = {};
       r.deck = deck; r.ver += 1;
       for (const id of Object.keys(r.players)) r.sw[id] = {};
       return r.ver;
@@ -211,37 +228,29 @@ const toCard = (item, desc = 200) => ({
 });
 
 // Fetch a deck suitable for the match game.
-// Mixes current hits with older favourites (so not everyone needs to be up to date),
-// then shuffles, so every fresh deck is in a different order with different titles.
-async function fetchMatchDeck(lang) {
+// Mixes current hits with older favourites (so not everyone needs to be up to date). Each list is read from two random pages
+// out of the first eight, everything is pooled and shuffled, and titles already dealt in this room (`exclude`) are skipped,
+// so every fresh deck is in a different order with different titles.
+async function fetchMatchDeck(lang, exclude = new Set()) {
   const key = String(process.env.TMDB_KEY || "").trim();
   if (!key) return [];
-  // Random result pages, so repeat games pull different titles from the same lists.
-  const page = () => 1 + Math.floor(Math.random() * 3);
+  const pages = () => { const a = 1 + Math.floor(Math.random() * 8); return [a, ((a + Math.floor(Math.random() * 7)) % 8) + 1]; };   // two different pages of 1..8
   try {
     const language = langOf(lang);
-    const older = { "primary_release_date.lte": "2016-12-31", "vote_count.gte": "1000", sort_by: "vote_average.desc", language };
-    const results = await Promise.allSettled([
-      tmdb(key, "/trending/movie/week", { page: page(), language }),          // what's hot now
-      tmdb(key, "/movie/popular", { page: page(), language }),                 // broadly popular
-      tmdb(key, "/movie/top_rated", { page: page(), language }),               // older classics
-      tmdb(key, "/discover/movie", { ...older, page: page() }),      // older crowd-pleasers
-    ]);
-    const lists = results.filter((r) => r.status === "fulfilled").map((r) => r.value.results || []);
-    // Interleave the lists so no single source dominates the top of the deck.
-    const pool = [];
-    const longest = Math.max(0, ...lists.map((l) => l.length));
-    for (let i = 0; i < longest; i++) for (const l of lists) if (l[i]) pool.push(l[i]);
+    const older = { "primary_release_date.lte": "2016-12-31", "vote_count.gte": "1000", sort_by: "vote_average.desc" };
+    const sources = [["/trending/movie/week", {}], ["/movie/popular", {}], ["/movie/top_rated", {}], ["/discover/movie", older]];
+    const calls = sources.flatMap(([path, extra]) => [...new Set(pages())].map((page) => tmdb(key, path, { ...extra, page, language })));
+    const results = await Promise.allSettled(calls);
+    const pool = results.filter((r) => r.status === "fulfilled").flatMap((r) => r.value.results || []);
     const seen = new Set();
-    const items = [];
-    for (const item of pool) {
-      if (seen.has(item.id)) continue;
+    const fresh = [], repeats = [];
+    for (const item of shuffle(pool)) {
+      if (seen.has(item.id) || !item.poster_path) continue;
       seen.add(item.id);
-      if (!item.poster_path) continue;
-      items.push(toCard(item));
-      if (items.length >= 40) break;
+      (exclude.has(String(item.id)) ? repeats : fresh).push(toCard(item));
     }
-    return shuffle(items);
+    // a small pool (or a very long game) can run out of unseen titles: top up with repeats rather than deal a short deck
+    return shuffle(fresh.concat(fresh.length < 30 ? repeats : []).slice(0, 40));
   } catch (e) {
     console.error("fetchMatchDeck:", e.message);
     return [];
@@ -260,8 +269,11 @@ async function roomState(s, code, playerId) {
     matches = [...a].filter((t) => b.has(t));
   }
   const partner = ids.find((id) => id !== playerId);
+  const done = await s.getDone(code);
   return {
     players, swipes, matches,
+    meDone: Boolean(players[playerId] && done[playerId]),
+    partnerDone: Boolean(partner && done[partner]),
     playerCount: ids.length,
     partnerName: partner ? players[partner] : null,
     partnerSwipes: partner ? Object.keys(swipes[partner] || {}).length : 0,
@@ -274,7 +286,7 @@ async function roomState(s, code, playerId) {
 async function handleMatch(req, res, pathname) {
   const method = req.method || "GET";
   const s = getStore();
-  const route = pathname.match(/^\/match\/([A-Z0-9]{6})(?:\/(join|swipe|poll|fresh|pick|title))?$/i);
+  const route = pathname.match(/^\/match\/([A-Z0-9]{6})(?:\/(join|swipe|poll|fresh|pick|title|done))?$/i);
   const code = route ? route[1].toUpperCase() : "";
   const action = route ? route[2] || "" : "";
 
@@ -289,6 +301,7 @@ async function handleMatch(req, res, pathname) {
       if (await s.create(c, deck, pk)) made = c;
     }
     if (!made) return send(res, 503, { error: "Couldn't make a room. Try again." });
+    await s.addSeen(made, deck.map((d) => d.id));
     return send(res, 200, { code: made, deckSize: deck.length });
   }
 
@@ -296,10 +309,11 @@ async function handleMatch(req, res, pathname) {
 
   // POST /match/:room/fresh — new shuffled deck, clears swipes and matches for both players
   if (method === "POST" && action === "fresh") {
-    if (!(await s.getDeck(code))) return send(res, 404, { error: "Room not found or expired" });
-    const deck = await fetchMatchDeck((await readBody(req)).lang);
+    if (!(await s.exists(code))) return send(res, 404, { error: "Room not found or expired" });
+    const deck = await fetchMatchDeck((await readBody(req)).lang, await s.getSeen(code));
     if (!deck.length) return send(res, 502, { error: "Couldn't load a new deck. Try again." });
     const deckVersion = await s.reset(code, deck);
+    await s.addSeen(code, deck.map((d) => d.id));
     return send(res, 200, { deck, deckVersion });
   }
 
@@ -317,7 +331,7 @@ async function handleMatch(req, res, pathname) {
 
   // POST /match/:room/swipe
   if (method === "POST" && action === "swipe") {
-    if (!(await s.getDeck(code))) return send(res, 404, { error: "Room not found" });
+    if (!(await s.exists(code))) return send(res, 404, { error: "Room not found" });
     const { playerId, tmdbId, vote } = await readBody(req); // vote: "r" or "l"
     if (!playerId || !tmdbId || !["r", "l"].includes(vote)) {
       return send(res, 400, { error: "Need playerId, tmdbId, vote (r|l)" });
@@ -335,12 +349,20 @@ async function handleMatch(req, res, pathname) {
     return send(res, 200, { ok: true, matched });
   }
 
+  // POST /match/:room/done — this player has finished the deck (or tapped Done)
+  if (method === "POST" && action === "done") {
+    if (!(await s.exists(code))) return send(res, 404, { error: "Room not found" });
+    const { playerId } = await readBody(req);
+    if (!playerId || !(await s.players(code))[playerId]) return send(res, 403, { error: "Unknown player" });
+    await s.setDone(code, playerId);
+    return send(res, 200, { ok: true });
+  }
+
   // GET /match/:room/poll — current room state; the deck is sent only when the caller's version is stale
   if (method === "GET" && action === "poll") {
     const url = new URL(req.url, "http://localhost");
     const playerId = url.searchParams.get("playerId") || "";
-    const deck = await s.getDeck(code);
-    if (!deck) return send(res, 404, { error: "Room not found" });
+    if (!(await s.exists(code))) return send(res, 404, { error: "Room not found" });
     const deckVersion = await s.getVer(code);
     const st = await roomState(s, code, playerId);
     const out = {
@@ -349,6 +371,8 @@ async function handleMatch(req, res, pathname) {
       partnerSwipes: st.partnerSwipes,
       mySwiped: st.mySwiped,
       myLiked: st.myLiked,
+      meDone: st.meDone,
+      partnerDone: st.partnerDone,
       matches: st.matches,
       deckVersion,
       pickN: await s.pickN(code),
@@ -356,7 +380,7 @@ async function handleMatch(req, res, pathname) {
       ts: Date.now(),
     };
     if (out.known) out.pk = await s.getPk(code);
-    if (String(url.searchParams.get("v") || "") !== String(deckVersion)) out.deck = deck;
+    if (String(url.searchParams.get("v") || "") !== String(deckVersion)) out.deck = await s.getDeck(code);
     return send(res, 200, out);
   }
 

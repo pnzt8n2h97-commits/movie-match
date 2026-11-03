@@ -9,7 +9,7 @@
     { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302", "stun:global.stun.twilio.com:3478", "stun:stun.cloudflare.com:3478"] },
     { urls: ["turn:openrelay.metered.ca:80", "turn:openrelay.metered.ca:443", "turns:openrelay.metered.ca:443?transport=tcp"], username: "openrelayproject", credential: "openrelayproject" }
   ] };
-  const KINDS = { swipe: 1, fresh: 1 };
+  const KINDS = { swipe: 1, fresh: 1, done: 1 };   // fresh/done carry no data: they just tell the other phone to check the server now
 
   // Only plain, expected shapes get through
   function clean(m) {
@@ -18,7 +18,7 @@
       if (!["r", "l"].includes(m.vote) || !/^\d{1,12}$/.test(String(m.id))) return null;
       return { k: "swipe", id: String(m.id), vote: m.vote, n: Math.max(0, Math.min(1000, parseInt(m.n, 10) || 0)) };
     }
-    return { k: "fresh" };
+    return { k: m.k };
   }
 
   const loadPeer = () => new Promise((res, rej) => {

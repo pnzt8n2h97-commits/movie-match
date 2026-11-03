@@ -97,6 +97,7 @@
   .t-b:disabled { opacity:.35; cursor:default; }
   .t-panel { position:absolute; inset:0; border-radius:18px; background:#f4f5f7; border:1px solid rgba(0,0,0,.06); display:flex; flex-direction:column; justify-content:center; align-items:center; gap:14px; padding:24px; text-align:center; }
   .t-panel p { margin:0; color:var(--muted); font-size:.92rem; max-width:32ch; }
+  .counter { margin:0; font-weight:700; font-size:.95rem; color:var(--text); }
   .waitpartner { margin:0; color:var(--muted); font-size:.9rem; text-align:center; min-height:1.4em; }
 
   /* Results */
@@ -229,6 +230,7 @@
       <button type="button" class="t-b nope" id="nopeBtn" aria-label="Nope"><span class="ring"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></span>Nope</button>
       <button type="button" class="t-b like" id="likeBtn" aria-label="Like"><span class="ring"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21s-8.5-5.2-8.5-11.4A4.9 4.9 0 0 1 12 6.8a4.9 4.9 0 0 1 8.5 2.8C20.5 15.8 12 21 12 21z"/></svg></span>Like</button>
     </div>
+    <p class="counter" id="counter" aria-live="off"></p>
     <p class="waitpartner" id="partnerStatus" aria-live="polite"></p>
     <button class="pill ghost" id="freshBtn" type="button" style="max-width:260px">New shuffled deck</button>
   </section>
@@ -240,10 +242,20 @@
     <div class="rgrid" id="resGrid"></div>
     <p class="none" id="resNone" hidden>No shared picks this time. Run it back with a fresh deck.</p>
     <div class="row2">
-      <button class="pill grad" id="freshResBtn" type="button">New shuffled deck</button>
+      <button class="pill grad" id="resPick" type="button">What should we watch?</button>
+      <button class="pill ghost" id="freshResBtn" type="button">Play again (new deck)</button>
       <button class="pill ghost" id="againBtn" type="button">Leave room</button>
       <button class="pill ghost" id="shareBtn" type="button">Share results</button>
     </div>
+  </section>
+
+  <!-- WAITING FOR THE OTHER PLAYER TO FINISH -->
+  <section class="screen" id="waitDoneScreen" hidden>
+    <div class="t-radar" aria-hidden="true"><span class="wave"></span><span class="wave two"></span><span class="dot"><svg viewBox="0 0 24 24"><path fill="#fff" d="M12 21.2s-8.8-5.3-8.8-11.7A5 5 0 0 1 12 6.6a5 5 0 0 1 8.8 2.9c0 6.4-8.8 11.7-8.8 11.7z"/><path fill="#fd267a" d="M10.2 9.6v5.6l4.6-2.8z"/></svg></span></div>
+    <b style="font-size:1.3rem;text-align:center" id="wdText" aria-live="polite">Waiting…</b>
+    <p class="lede" id="wdProg"></p>
+    <p class="lede">You're done swiping. Results show up as soon as you both are.</p>
+    <div class="row2"><button class="pill ghost" id="wdSkip" type="button">See results now</button></div>
   </section>
 
   <!-- PICK: one big card at the end, a title that wasn't in the deck -->
@@ -279,6 +291,7 @@ const reduceMotion = () => window.matchMedia("(prefers-reduced-motion:reduce)").
 
 let roomCode = "", playerId = "", myName = "", deck = [], idx = 0;
 let matched = [], pollTimer = null, lastTs = 0, polling = false, busy = false, deckVer = 0, partnerName = "", noticeUntil = 0;
+let iAmDone = false, partnerDoneFlag = false;
 let role = "", pk = "", link = null, netOn = false, myVotes = {}, partnerVotes = {}, partnerCount = 0, serverPartnerSwipes = 0, partnerHere = false;
 const lang = () => navigator.language || "en-US";
 const byId = (id) => deck.find((d) => String(d.id) === String(id));
@@ -288,7 +301,7 @@ const saveSession = () => { try { sessionStorage.setItem("mm", JSON.stringify({ 
 const clearSession = () => { try { sessionStorage.removeItem("mm"); } catch (_) {} };
 
 function show(id) {
-  ["homeScreen","waitScreen","swipeScreen","resultsScreen","pickScreen"].forEach((s) => { $(s).hidden = s !== id; });
+  ["homeScreen","waitScreen","swipeScreen","waitDoneScreen","resultsScreen","pickScreen"].forEach((s) => { $(s).hidden = s !== id; });
   $("doneBtn").hidden = id !== "swipeScreen";
   if (id !== "swipeScreen") $("topPill").textContent = id === "waitScreen" ? "Room " + roomCode : "";
   window.scrollTo(0, 0);
@@ -328,6 +341,7 @@ async function enter(code, name, asRole) {
   if (!deck.length) throw new Error("This site has no movie deck set up yet (TMDB key missing).");
   role = asRole; pk = d.pk || ""; resetVotes();
   saveSession(); startNet();
+  try { if (location.search) history.replaceState(null, "", location.pathname); } catch (_) {}
   if (d.playerCount >= 2) { startSwiping(); return startPoll(); }
   showWait(code, name);
 }
@@ -355,7 +369,12 @@ async function resume() {
     idx = 0; while (idx < deck.length && done.has(String(deck[idx].id))) idx++;
     matched = (d.matches || []).map(byId).filter(Boolean);
     startNet();
-    if (d.playerCount >= 2) { startSwiping(); if (idx >= deck.length) finish(); startPoll(); }
+    if (d.playerCount >= 2) {
+      startSwiping(); partnerDoneFlag = Boolean(d.partnerDone);
+      if (d.meDone) { iAmDone = true; if (d.partnerDone) renderResults(); else { show("waitDoneScreen"); renderWaitDone(); } }
+      else if (idx >= deck.length) finish();
+      startPoll();
+    }
     else showWait(roomCode, myName);
     return true;
   } catch (_) { clearSession(); return false; }
@@ -384,7 +403,7 @@ function pollNow() { if (!polling) return; clearTimeout(pollTimer); loop(); }
 function leave(msg) { stopPoll(); stopNet(); clearSession(); roomCode = playerId = ""; deck = []; matched = []; resetVotes(); if (msg) alert(msg); show("homeScreen"); }
 
 /* Live link to the other phone (see net.js). Optional: if it never connects, polling does the job. */
-function resetVotes() { myVotes = {}; partnerVotes = {}; partnerCount = 0; serverPartnerSwipes = 0; pickN = 0; }
+function resetVotes() { myVotes = {}; partnerVotes = {}; partnerCount = 0; serverPartnerSwipes = 0; pickN = 0; iAmDone = false; partnerDoneFlag = false; }
 function startNet() {
   stopNet();
   if (!roomCode || !pk || !window.MMNet) return;
@@ -400,7 +419,7 @@ function onPeer(m) {
     partnerVotes[m.id] = m.vote; partnerCount = Math.max(partnerCount, m.n); partnerHere = true;
     if (m.vote === "r" && myVotes[m.id] === "r") addMatch(byId(m.id));
     setPartnerStatus();
-  } else if (m.k === "fresh") pollNow();
+  } else if (m.k === "fresh" || m.k === "done") pollNow();
 }
 function addMatch(card, delay) {
   if (!card || matched.some((x) => String(x.id) === String(card.id))) return;
@@ -410,7 +429,7 @@ function addMatch(card, delay) {
 function setPartnerStatus() {
   if ($("swipeScreen").hidden || !partnerHere || Date.now() < noticeUntil) return;
   const who = partnerName || "Your friend", n = Math.max(serverPartnerSwipes, partnerCount);
-  $("partnerStatus").textContent = (n >= deck.length ? `${who} finished the deck` : `${who} has swiped ${n} of ${deck.length}`) + (netOn ? " · live" : "");
+  $("partnerStatus").textContent = (partnerDoneFlag || n >= deck.length ? `${who} is done` : `${who} has swiped ${n} of ${deck.length}`) + (netOn ? " · live" : "");
 }
 function onState(d) {
   // Either player asked for a new deck: take it (the server only sends it when it changed).
@@ -420,19 +439,29 @@ function onState(d) {
     $("partnerName").textContent = partnerName || "Your friend"; $("partnerRow").classList.add("on");
     setTimeout(startSwiping, 700);
   }
+  const matchesBefore = matched.length;
   const have = new Set(matched.map((m) => String(m.id)));
   (d.matches || []).filter((id) => !have.has(String(id))).map(byId).filter(Boolean).forEach((m, i) => addMatch(m, i * 1400));   // stagger only the new ones
   if (!$("pickScreen").hidden && !pickBusy && d.pickN > pickN) showPick(d.pickN);   // the other player asked for another pick
-  partnerHere = d.playerCount >= 2; serverPartnerSwipes = d.partnerSwipes || 0;
+  partnerHere = d.playerCount >= 2; serverPartnerSwipes = d.partnerSwipes || 0; partnerDoneFlag = Boolean(d.partnerDone);
   setPartnerStatus();
+  // the game ends once both players are done
+  if (!$("waitDoneScreen").hidden) { if (partnerDoneFlag) gameOver(); else renderWaitDone(); }
+  else if (!$("resultsScreen").hidden && matched.length !== matchesBefore) renderResults();
 }
+function renderWaitDone() {
+  const who = partnerName || "your friend", n = Math.min(Math.max(serverPartnerSwipes, partnerCount), deck.length);
+  $("wdText").textContent = partnerHere ? `Waiting for ${who} to finish…` : "Waiting for your friend…";
+  $("wdProg").textContent = partnerHere ? `${who} has swiped ${n} of ${deck.length}` : "";
+}
+function gameOver() { renderResults(); confetti(); if (navigator.vibrate) navigator.vibrate([30, 40, 30]); }
 
 /* Fresh deck: a new shuffled deck for both players, swipes and matches reset */
 function applyDeck(newDeck, ver) {
   deck = newDeck; deckVer = ver; idx = 0; matched = []; busy = false; resetVotes();
   pill();
   if (!$("swipeScreen").hidden) render();
-  else if (!$("resultsScreen").hidden || !$("pickScreen").hidden) { show("swipeScreen"); render(); }
+  else if (!$("resultsScreen").hidden || !$("pickScreen").hidden || !$("waitDoneScreen").hidden) { show("swipeScreen"); render(); }
   if (!$("swipeScreen").hidden) { $("partnerStatus").textContent = "New deck! Both of you start fresh."; noticeUntil = Date.now() + 4000; }
 }
 async function freshDeck(btn) {
@@ -465,6 +494,7 @@ function card(c, top) {
 }
 function render() {
   const box = $("deckBox");
+  $("counter").textContent = deck.length ? `Movie ${Math.min(idx + 1, deck.length)} of ${deck.length}` : "";
   if (idx >= deck.length) { box.innerHTML = `<div class="t-panel"><div class="t-radar" aria-hidden="true"><span class="wave"></span><span class="dot"><svg viewBox="0 0 24 24" width="44" height="44"><path fill="#fff" d="M12 21.2s-8.8-5.3-8.8-11.7A5 5 0 0 1 12 6.6a5 5 0 0 1 8.8 2.9c0 6.4-8.8 11.7-8.8 11.7z"/></svg></span></div><b style="font-size:1.3rem">That's the deck</b><p>Tap Done to see your matches.</p></div>`; $("nopeBtn").disabled = $("likeBtn").disabled = true; return; }
   $("nopeBtn").disabled = $("likeBtn").disabled = false;
   box.innerHTML = (deck[idx + 1] ? card(deck[idx + 1], false) : "") + card(deck[idx], true);
@@ -530,11 +560,14 @@ function burst(m) {
 
 /* Results */
 $("doneBtn").addEventListener("click", finish);
-// Done (or the deck running out) lands on the pick card. Polling keeps running, so a "New shuffled deck" from the other player still arrives.
+// Done (or the deck running out) tells the server this player is finished. When both are, the game is over: results first, then the pick.
 async function finish() {
-  if (!$("pickScreen").hidden || !$("resultsScreen").hidden) return;
-  try { const d = await api(`/match/${roomCode}/poll?playerId=${encodeURIComponent(playerId)}&v=${deckVer}`); if (d.matches) matched = d.matches.map(byId).filter(Boolean); } catch (_) {}
-  showPick();
+  if (iAmDone || !roomCode) return;
+  iAmDone = true;
+  show("waitDoneScreen"); renderWaitDone();
+  try { await post(`/match/${roomCode}/done`, { playerId }); } catch (_) {}
+  sendPeer({ k: "done" });
+  pollNow();
 }
 let pickN = 0, pickBusy = false, curPick = null;
 function pickCardHTML(c) {
@@ -577,9 +610,11 @@ function confetti() {
 }
 $("pickMore").addEventListener("click", async () => { await showPick(pickN + 1); sendPeer({ k: "fresh" }); });   // the other phone follows to the same pick
 $("pickResults").addEventListener("click", renderResults);
+$("resPick").addEventListener("click", () => showPick());
+$("wdSkip").addEventListener("click", gameOver);
 function renderResults() {
   const n = matched.length;
-  $("resTitle").textContent = n ? "It's a match!" : "No match yet";
+  $("resTitle").textContent = n ? "It's a match!" : "No match this time";
   $("resSub").textContent = n ? `You both said yes to ${n} ${n === 1 ? "movie" : "movies"}.` : "";
   $("resNone").hidden = n > 0;
   $("resGrid").innerHTML = matched.map((m) => `<button type="button" class="rcard" data-id="${esc(m.id)}" aria-label="${esc(m.title)}: where to watch"><img src="${esc(m.poster)}" alt="" loading="lazy"><div>${esc(m.title)}${m.year ? `<small>${esc(m.year)}</small>` : ""}</div></button>`).join("");
@@ -632,7 +667,8 @@ $("pickWatch").addEventListener("click", () => openTitle(curPick, $("pickWatch")
 
 /* Invite link: /match?join=CODE */
 (() => { const c = (new URLSearchParams(location.search).get("join") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
-  if (c.length === 6) { $("joinCode").value = c; $("p2Name").focus(); } else resume(); })();
+  let saved = null; try { saved = JSON.parse(sessionStorage.getItem("mm") || "null"); } catch (_) {}
+  if (c.length === 6 && !(saved && saved.code === c)) { $("joinCode").value = c; $("p2Name").focus(); } else resume(); })();
 </script>
 </body>
 </html>
