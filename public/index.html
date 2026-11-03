@@ -232,6 +232,8 @@
   </section>
 </div>
 
+<script src="/vendor/qrcode.js"></script>
+<script src="/net.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
@@ -239,10 +241,12 @@ const reduceMotion = () => window.matchMedia("(prefers-reduced-motion:reduce)").
 
 let roomCode = "", playerId = "", myName = "", deck = [], idx = 0;
 let matched = [], pollTimer = null, lastTs = 0, polling = false, busy = false, deckVer = 0, partnerName = "", noticeUntil = 0;
+let role = "", pk = "", link = null, netOn = false, myVotes = {}, partnerVotes = {}, partnerCount = 0, serverPartnerSwipes = 0, partnerHere = false;
+const lang = () => navigator.language || "en-US";
 const byId = (id) => deck.find((d) => String(d.id) === String(id));
 
 /* Remember the seat for this tab, so a refresh puts you back in your room */
-const saveSession = () => { try { sessionStorage.setItem("mm", JSON.stringify({ code: roomCode, playerId, name: myName })); } catch (_) {} };
+const saveSession = () => { try { sessionStorage.setItem("mm", JSON.stringify({ code: roomCode, playerId, name: myName, role, pk })); } catch (_) {} };
 const clearSession = () => { try { sessionStorage.removeItem("mm"); } catch (_) {} };
 
 function show(id) {
@@ -266,8 +270,8 @@ $("createBtn").addEventListener("click", async () => {
   $("createErr").textContent = ""; myName = $("p1Name").value.trim() || "Player 1";
   $("createBtn").disabled = true;
   try {
-    const { code } = await post("/match/new", {});
-    await enter(code, myName);
+    const { code } = await post("/match/new", { lang: lang() });
+    await enter(code, myName, "host");
   } catch (e) { $("createErr").textContent = e.message; }
   $("createBtn").disabled = false;
 });
@@ -277,22 +281,23 @@ $("joinBtn").addEventListener("click", async () => {
   if (code.length !== 6) { $("joinErr").textContent = "Room codes are 6 characters."; return; }
   myName = $("p2Name").value.trim() || "Player 2";
   $("joinBtn").disabled = true;
-  try { await enter(code, myName); } catch (e) { $("joinErr").textContent = e.status === 404 ? "No room with that code. It may have expired." : e.message; }
+  try { await enter(code, myName, "guest"); } catch (e) { $("joinErr").textContent = e.status === 404 ? "No room with that code. It may have expired." : e.message; }
   $("joinBtn").disabled = false;
 });
-async function enter(code, name) {
+async function enter(code, name, asRole) {
   const d = await post(`/match/${code}/join`, { name });
   roomCode = code; playerId = d.playerId; deck = d.deck || []; deckVer = d.deckVersion || 1; idx = 0; matched = []; lastTs = 0; partnerName = d.partnerName || "";
   if (!deck.length) throw new Error("This site has no movie deck set up yet (TMDB key missing).");
-  saveSession();
+  role = asRole; pk = d.pk || ""; resetVotes();
+  saveSession(); startNet();
   if (d.playerCount >= 2) { startSwiping(); return startPoll(); }
   showWait(code, name);
 }
 function showWait(code, name) {
   $("waitCode").textContent = code; $("meName").textContent = name;
-  const link = `${location.origin}/match?join=${code}`;
-  $("waitLink").value = link;
-  $("waitQR").innerHTML = `<img alt="QR code for the invite link" src="https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=0&data=${encodeURIComponent(link)}">`;
+  const inviteUrl = `${location.origin}/match?join=${code}`;
+  $("waitLink").value = inviteUrl;
+  try { const q = qrcode(0, "M"); q.addData(inviteUrl); q.make(); $("waitQR").innerHTML = `<img alt="QR code for the invite link" src="${q.createDataURL(6, 2)}">`; } catch (_) { $("waitQR").innerHTML = ""; }
   $("partnerName").textContent = "Waiting…"; $("partnerRow").classList.remove("on");
   show("waitScreen"); startPoll();
 }
@@ -305,10 +310,13 @@ async function resume() {
     const d = await api(`/match/${s.code}/poll?playerId=${encodeURIComponent(s.playerId)}&v=0`);
     if (!d.known || !d.deck) throw new Error("gone");
     roomCode = s.code; playerId = s.playerId; myName = s.name || ""; deck = d.deck; deckVer = d.deckVersion; lastTs = 0;
+    role = s.role || "guest"; pk = d.pk || s.pk || ""; resetVotes();
+    const liked = new Set(d.myLiked || []); (d.mySwiped || []).forEach((id) => { myVotes[id] = liked.has(id) ? "r" : "l"; });
     partnerName = d.partnerName || "";
     const done = new Set(d.mySwiped);
     idx = 0; while (idx < deck.length && done.has(String(deck[idx].id))) idx++;
     matched = (d.matches || []).map(byId).filter(Boolean);
+    startNet();
     if (d.playerCount >= 2) { startSwiping(); if (idx >= deck.length) finish(); startPoll(); }
     else showWait(roomCode, myName);
     return true;
@@ -324,7 +332,7 @@ function startPoll() { if (polling) return; polling = true; loop(); }
 function stopPoll() { polling = false; clearTimeout(pollTimer); }
 async function loop() {
   if (!polling) return;
-  let wait = 1500;
+  let wait = netOn ? 4000 : 1500;   // the live link brings instant updates; polling just keeps things honest
   try {
     const d = await api(`/match/${roomCode}/poll?playerId=${encodeURIComponent(playerId)}&v=${deckVer}`);
     lastTs = d.ts || lastTs;
@@ -334,7 +342,38 @@ async function loop() {
   } catch (e) { if (e.status === 404) { leave("This room expired."); return; } wait = 2500; }
   pollTimer = setTimeout(loop, wait);
 }
-function leave(msg) { stopPoll(); clearSession(); roomCode = playerId = ""; deck = []; matched = []; if (msg) alert(msg); show("homeScreen"); }
+function pollNow() { if (!polling) return; clearTimeout(pollTimer); loop(); }
+function leave(msg) { stopPoll(); stopNet(); clearSession(); roomCode = playerId = ""; deck = []; matched = []; resetVotes(); if (msg) alert(msg); show("homeScreen"); }
+
+/* Live link to the other phone (see net.js). Optional: if it never connects, polling does the job. */
+function resetVotes() { myVotes = {}; partnerVotes = {}; partnerCount = 0; serverPartnerSwipes = 0; }
+function startNet() {
+  stopNet();
+  if (!roomCode || !pk || !window.MMNet) return;
+  link = MMNet.open({ code: roomCode, pk, host: role === "host",
+    onOpen: () => { netOn = true; setPartnerStatus(); },
+    onClose: () => { netOn = false; setPartnerStatus(); pollNow(); },
+    onMsg: onPeer });
+}
+function stopNet() { try { link && link.stop(); } catch (_) {} link = null; netOn = false; }
+function sendPeer(m) { try { link && link.send(m); } catch (_) {} }
+function onPeer(m) {
+  if (m.k === "swipe") {
+    partnerVotes[m.id] = m.vote; partnerCount = Math.max(partnerCount, m.n); partnerHere = true;
+    if (m.vote === "r" && myVotes[m.id] === "r") addMatch(byId(m.id));
+    setPartnerStatus();
+  } else if (m.k === "fresh") pollNow();
+}
+function addMatch(card, delay) {
+  if (!card || matched.some((x) => String(x.id) === String(card.id))) return;
+  matched.push(card); pill();
+  if (!$("swipeScreen").hidden) setTimeout(() => burst(card), delay || 0);
+}
+function setPartnerStatus() {
+  if ($("swipeScreen").hidden || !partnerHere || Date.now() < noticeUntil) return;
+  const who = partnerName || "Your friend", n = Math.max(serverPartnerSwipes, partnerCount);
+  $("partnerStatus").textContent = (n >= deck.length ? `${who} finished the deck` : `${who} has swiped ${n} of ${deck.length}`) + (netOn ? " · live" : "");
+}
 function onState(d) {
   // Either player asked for a new deck: take it (the server only sends it when it changed).
   if (d.deck && d.deckVersion && d.deckVersion !== deckVer) applyDeck(d.deck, d.deckVersion);
@@ -344,20 +383,14 @@ function onState(d) {
     setTimeout(startSwiping, 700);
   }
   const have = new Set(matched.map((m) => String(m.id)));
-  const fresh = (d.matches || []).filter((id) => !have.has(String(id))).map(byId).filter(Boolean);
-  if (fresh.length) {
-    matched = matched.concat(fresh); pill();
-    if (!$("swipeScreen").hidden) fresh.forEach((m, i) => setTimeout(() => burst(m), i * 1400));
-  }
-  if (!$("swipeScreen").hidden && d.playerCount >= 2 && Date.now() > noticeUntil) {
-    const who = partnerName || "Your friend";
-    $("partnerStatus").textContent = d.partnerSwipes >= deck.length ? `${who} finished the deck` : `${who} has swiped ${d.partnerSwipes} of ${deck.length}`;
-  }
+  (d.matches || []).filter((id) => !have.has(String(id))).map(byId).filter(Boolean).forEach((m, i) => addMatch(m, i * 1400));   // stagger only the new ones
+  partnerHere = d.playerCount >= 2; serverPartnerSwipes = d.partnerSwipes || 0;
+  setPartnerStatus();
 }
 
 /* Fresh deck: a new shuffled deck for both players, swipes and matches reset */
 function applyDeck(newDeck, ver) {
-  deck = newDeck; deckVer = ver; idx = 0; matched = []; busy = false;
+  deck = newDeck; deckVer = ver; idx = 0; matched = []; busy = false; resetVotes();
   pill();
   if (!$("swipeScreen").hidden) render();
   else if (!$("resultsScreen").hidden || !$("pickScreen").hidden) { show("swipeScreen"); render(); }
@@ -366,8 +399,9 @@ function applyDeck(newDeck, ver) {
 async function freshDeck(btn) {
   btn.disabled = true;
   try {
-    const d = await post(`/match/${roomCode}/fresh`, {});
+    const d = await post(`/match/${roomCode}/fresh`, { lang: lang() });
     applyDeck(d.deck, d.deckVersion);
+    sendPeer({ k: "fresh" });
     show("swipeScreen"); render(); pill(); startPoll();
   } catch (e) { $("partnerStatus").textContent = e.message; }
   btn.disabled = false;
@@ -404,9 +438,11 @@ function answer(vote) {
   if (navigator.vibrate) navigator.vibrate(vote === "r" ? 30 : [20, 40, 20]);
   el.style.transition = reduceMotion() ? "none" : "transform .3s ease-in, opacity .3s";
   el.style.transform = `translateX(${dir * 130}%) rotate(${dir * 18}deg)`; el.style.opacity = "0";
+  myVotes[String(c.id)] = vote;
+  sendPeer({ k: "swipe", id: String(c.id), vote, n: Object.keys(myVotes).length });   // instant, straight to the other phone
+  if (vote === "r" && partnerVotes[String(c.id)] === "r") addMatch(c);                 // they already liked it: match right now
   post(`/match/${roomCode}/swipe`, { playerId, tmdbId: String(c.id), vote }).then((d) => {
-    if (d.matched && !matched.some((x) => String(x.id) === String(c.id))) { matched.push(c); burst(c); }
-    pill();
+    if (d.matched) addMatch(c);                                                         // the server's word is final
   }).catch(() => {});
   setTimeout(() => {
     idx++; busy = false; render();
@@ -473,7 +509,7 @@ async function showPick() {
   $("pickWhy").textContent = "";
   $("pickMore").disabled = true;
   try {
-    const d = await api(`/match/${roomCode}/pick?exclude=${encodeURIComponent(shownPicks.join(","))}`);
+    const d = await api(`/match/${roomCode}/pick?exclude=${encodeURIComponent(shownPicks.join(","))}&lang=${encodeURIComponent(lang())}`);
     shownPicks.push(String(d.pick.id));
     $("pickCard").innerHTML = pickCardHTML(d.pick);
     confetti();

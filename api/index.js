@@ -22,6 +22,9 @@ async function readBody(req) {
   }
 }
 
+// A browser language tag like "de", "pt-BR" or "zh-CN"; anything else falls back to English
+const langOf = (l) => (/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(String(l || "")) ? String(l) : "en-US");
+
 async function tmdb(key, path, params = {}) {
   const url = new URL(`https://api.themoviedb.org/3${path}`);
   const headers = {};
@@ -50,6 +53,7 @@ function shuffle(arr) {
 // same instant never overwrite each other (each player owns their own hash):
 //   match:CODE:deck       the deck (JSON)
 //   match:CODE:ver        deck version, bumped by /fresh
+//   match:CODE:pk         pairing key: proves a phone is in the room when two phones link up directly
 //   match:CODE:players    hash  playerId → name
 //   match:CODE:sw:PID     hash  tmdbId → "r" | "l"
 // Matches are never stored: they are the titles both players swiped right on.
@@ -70,12 +74,14 @@ function redisStore(redis) {
   const parse = (v) => (typeof v === "string" ? JSON.parse(v) : v);
   return {
     // false if the code is already taken
-    async create(code, deck) {
+    async create(code, deck, pk) {
       const ok = await redis.set(k(code, "deck"), JSON.stringify(deck), { ex: ROOM_TTL, nx: true });
       if (!ok) return false;
       await redis.set(k(code, "ver"), 1, { ex: ROOM_TTL });
+      await redis.set(k(code, "pk"), pk, { ex: ROOM_TTL });
       return true;
     },
+    async getPk(code) { return String(await redis.get(k(code, "pk")) || ""); },
     async getDeck(code) {
       const d = await redis.get(k(code, "deck"));
       return d ? parse(d) : null;
@@ -128,11 +134,12 @@ function memoryStore() {
     return r;
   };
   return {
-    async create(code, deck) {
+    async create(code, deck, pk) {
       if (live(code)) return false;
-      rooms.set(code, { deck, ver: 1, players: {}, sw: {}, expiresAt: Date.now() + ROOM_TTL * 1000 });
+      rooms.set(code, { deck, ver: 1, pk, players: {}, sw: {}, expiresAt: Date.now() + ROOM_TTL * 1000 });
       return true;
     },
+    async getPk(code) { const r = live(code); return r ? r.pk : ""; },
     async getDeck(code) { const r = live(code); return r ? r.deck : null; },
     async getVer(code) { const r = live(code); return r ? r.ver : 1; },
     async players(code) { const r = live(code); return r ? { ...r.players } : {}; },
@@ -192,17 +199,18 @@ const toCard = (item, desc = 200) => ({
 // Fetch a deck suitable for the match game.
 // Mixes current hits with older favourites (so not everyone needs to be up to date),
 // then shuffles, so every fresh deck is in a different order with different titles.
-async function fetchMatchDeck() {
+async function fetchMatchDeck(lang) {
   const key = String(process.env.TMDB_KEY || "").trim();
   if (!key) return [];
   // Random result pages, so repeat games pull different titles from the same lists.
   const page = () => 1 + Math.floor(Math.random() * 3);
   try {
-    const older = { "primary_release_date.lte": "2016-12-31", "vote_count.gte": "1000", sort_by: "vote_average.desc" };
+    const language = langOf(lang);
+    const older = { "primary_release_date.lte": "2016-12-31", "vote_count.gte": "1000", sort_by: "vote_average.desc", language };
     const results = await Promise.allSettled([
-      tmdb(key, "/trending/movie/week", { page: page() }),          // what's hot now
-      tmdb(key, "/movie/popular", { page: page() }),                 // broadly popular
-      tmdb(key, "/movie/top_rated", { page: page() }),               // older classics
+      tmdb(key, "/trending/movie/week", { page: page(), language }),          // what's hot now
+      tmdb(key, "/movie/popular", { page: page(), language }),                 // broadly popular
+      tmdb(key, "/movie/top_rated", { page: page(), language }),               // older classics
       tmdb(key, "/discover/movie", { ...older, page: page() }),      // older crowd-pleasers
     ]);
     const lists = results.filter((r) => r.status === "fulfilled").map((r) => r.value.results || []);
@@ -244,6 +252,7 @@ async function roomState(s, code, playerId) {
     partnerName: partner ? players[partner] : null,
     partnerSwipes: partner ? Object.keys(swipes[partner] || {}).length : 0,
     mySwiped: players[playerId] ? Object.keys(swipes[playerId] || {}) : [],
+    myLiked: players[playerId] ? [...liked(playerId)] : [],
   };
 }
 
@@ -257,12 +266,13 @@ async function handleMatch(req, res, pathname) {
 
   // POST /match/new — create a room
   if (method === "POST" && pathname === "/match/new") {
-    const deck = await fetchMatchDeck();
+    const deck = await fetchMatchDeck((await readBody(req)).lang);
     if (!deck.length) return send(res, 502, { error: "This site has no movie deck set up yet (TMDB key missing or rejected)." });
     let made = "";
+    const pk = require("crypto").randomBytes(9).toString("hex");
     for (let i = 0; i < 8 && !made; i++) {
       const c = genCode();
-      if (await s.create(c, deck)) made = c;
+      if (await s.create(c, deck, pk)) made = c;
     }
     if (!made) return send(res, 503, { error: "Couldn't make a room. Try again." });
     return send(res, 200, { code: made, deckSize: deck.length });
@@ -273,7 +283,7 @@ async function handleMatch(req, res, pathname) {
   // POST /match/:room/fresh — new shuffled deck, clears swipes and matches for both players
   if (method === "POST" && action === "fresh") {
     if (!(await s.getDeck(code))) return send(res, 404, { error: "Room not found or expired" });
-    const deck = await fetchMatchDeck();
+    const deck = await fetchMatchDeck((await readBody(req)).lang);
     if (!deck.length) return send(res, 502, { error: "Couldn't load a new deck. Try again." });
     const deckVersion = await s.reset(code, deck);
     return send(res, 200, { deck, deckVersion });
@@ -285,10 +295,10 @@ async function handleMatch(req, res, pathname) {
     if (!deck) return send(res, 404, { error: "Room not found or expired" });
     const body = await readBody(req);
     const playerId = newPlayerId();
-    const count = await s.addPlayer(code, playerId, String(body.name || "Player").slice(0, 30));
+    const count = await s.addPlayer(code, playerId, Array.from(String(body.name || "Player")).slice(0, 30).join(""));
     if (count < 0) return send(res, 409, { error: "Room is full" });
     const state = await roomState(s, code, playerId);
-    return send(res, 200, { playerId, deck, deckVersion: await s.getVer(code), playerCount: count, partnerName: state.partnerName });
+    return send(res, 200, { playerId, pk: await s.getPk(code), deck, deckVersion: await s.getVer(code), playerCount: count, partnerName: state.partnerName });
   }
 
   // POST /match/:room/swipe
@@ -324,11 +334,13 @@ async function handleMatch(req, res, pathname) {
       partnerName: st.partnerName,
       partnerSwipes: st.partnerSwipes,
       mySwiped: st.mySwiped,
+      myLiked: st.myLiked,
       matches: st.matches,
       deckVersion,
       known: Boolean(st.players[playerId]),
       ts: Date.now(),
     };
+    if (out.known) out.pk = await s.getPk(code);
     if (String(url.searchParams.get("v") || "") !== String(deckVersion)) out.deck = deck;
     return send(res, 200, out);
   }
@@ -356,7 +368,7 @@ async function handleMatch(req, res, pathname) {
 
     for (const seed of shuffle(seeds).slice(0, 3)) {
       try {
-        const data = await tmdb(key, `/movie/${seed.id}/recommendations`);
+        const data = await tmdb(key, `/movie/${seed.id}/recommendations`, { language: langOf(url.searchParams.get("lang")) });
         const cands = (data.results || []).filter(
           (r) => r.poster_path && !inDeck.has(String(r.id)) && !shown.has(String(r.id))
         );
