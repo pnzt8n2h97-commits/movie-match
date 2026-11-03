@@ -53,6 +53,8 @@ function shuffle(arr) {
 // same instant never overwrite each other (each player owns their own hash):
 //   match:CODE:deck       the deck (JSON)
 //   match:CODE:ver        deck version, bumped by /fresh
+//   match:CODE:pickn      number of the current "Watch this tonight" pick (1, 2, ...)
+//   match:CODE:pick:N     pick number N, written once (first writer wins) so both phones get the same title
 //   match:CODE:pk         pairing key: proves a phone is in the room when two phones link up directly
 //   match:CODE:players    hash  playerId → name
 //   match:CODE:sw:PID     hash  tmdbId → "r" | "l"
@@ -113,8 +115,15 @@ function redisStore(redis) {
       for (const [t, v] of Object.entries(h || {})) out[t] = String(v);
       return out;
     },
+    async pickN(code) { return Number(await redis.get(k(code, "pickn"))) || 0; },
+    async setPickN(code, n) { await redis.set(k(code, "pickn"), n, { ex: ROOM_TTL }); },
+    async getPick(code, n) { const v = await redis.get(k(code, `pick:${n}`)); return v ? parse(v) : null; },
+    // true if this call wrote it, false if someone else got there first
+    async putPick(code, n, pick) { return Boolean(await redis.set(k(code, `pick:${n}`), JSON.stringify(pick), { ex: ROOM_TTL, nx: true })); },
     async reset(code, deck) {
       const ids = Object.keys(await this.players(code));
+      const pn = await this.pickN(code);
+      if (pn) await redis.del(k(code, "pickn"), ...Array.from({ length: pn }, (_, i) => k(code, `pick:${i + 1}`)));
       await redis.set(k(code, "deck"), JSON.stringify(deck), { ex: ROOM_TTL });
       const ver = await redis.incr(k(code, "ver"));
       await redis.expire(k(code, "ver"), ROOM_TTL);
@@ -152,8 +161,13 @@ function memoryStore() {
     },
     async swipe(code, id, tmdbId, vote) { const r = live(code); if (r) (r.sw[id] = r.sw[id] || {})[tmdbId] = vote; },
     async swipes(code, id) { const r = live(code); return r ? { ...(r.sw[id] || {}) } : {}; },
+    async pickN(code) { const r = live(code); return r && r.pickn || 0; },
+    async setPickN(code, n) { const r = live(code); if (r) r.pickn = n; },
+    async getPick(code, n) { const r = live(code); return r && r.picks && r.picks[n] || null; },
+    async putPick(code, n, pick) { const r = live(code); if (!r) return false; r.picks = r.picks || {}; if (r.picks[n]) return false; r.picks[n] = pick; return true; },
     async reset(code, deck) {
       const r = live(code);
+      r.picks = {}; r.pickn = 0;
       r.deck = deck; r.ver += 1;
       for (const id of Object.keys(r.players)) r.sw[id] = {};
       return r.ver;
@@ -337,6 +351,7 @@ async function handleMatch(req, res, pathname) {
       myLiked: st.myLiked,
       matches: st.matches,
       deckVersion,
+      pickN: await s.pickN(code),
       known: Boolean(st.players[playerId]),
       ts: Date.now(),
     };
@@ -345,7 +360,8 @@ async function handleMatch(req, res, pathname) {
     return send(res, 200, out);
   }
 
-  // GET /match/:room/pick — one title that is NOT in the deck, recommended from what the pair liked.
+  // GET /match/:room/pick?n=K — the pair's "Watch this tonight" title, NOT in the deck, recommended from what they liked.
+  // Pick number N is made once per room and stored, so both phones always see the same title; without n you get the current one.
   // Seeds: titles both said yes to; else titles anyone in the room liked; else any deck title.
   if (method === "GET" && action === "pick") {
     const deck = await s.getDeck(code);
@@ -353,33 +369,42 @@ async function handleMatch(req, res, pathname) {
     const key = String(process.env.TMDB_KEY || "").trim();
     if (!key) return send(res, 502, { error: "Recommendations need the site's TMDB key." });
     const url = new URL(req.url, "http://localhost");
-    const shown = new Set((url.searchParams.get("exclude") || "").split(",").filter(Boolean));
-    const inDeck = new Set(deck.map((d) => String(d.id)));
-    const byId = (id) => deck.find((d) => String(d.id) === String(id));
+    const want = Math.max(1, Math.min(50, parseInt(url.searchParams.get("n"), 10) || (await s.pickN(code)) || 1));
+    let item = await s.getPick(code, want);
+    if (!item) {
+      const shown = new Set();
+      for (let i = 1; i < want; i++) { const prev = await s.getPick(code, i); if (prev) shown.add(String(prev.pick.id)); }
+      const inDeck = new Set(deck.map((d) => String(d.id)));
+      const byId = (id) => deck.find((d) => String(d.id) === String(id));
 
-    const st = await roomState(s, code, "");
-    let seeds = st.matches.map(byId).filter(Boolean);
-    if (!seeds.length) {
-      const liked = new Set();
-      for (const sw of Object.values(st.swipes)) for (const [id, v] of Object.entries(sw)) if (v === "r") liked.add(id);
-      seeds = [...liked].map(byId).filter(Boolean);
-    }
-    if (!seeds.length) seeds = deck.slice();
-
-    for (const seed of shuffle(seeds).slice(0, 3)) {
-      try {
-        const data = await tmdb(key, `/movie/${seed.id}/recommendations`, { language: langOf(url.searchParams.get("lang")) });
-        const cands = (data.results || []).filter(
-          (r) => r.poster_path && !inDeck.has(String(r.id)) && !shown.has(String(r.id))
-        );
-        if (!cands.length) continue;
-        const r = cands[Math.floor(Math.random() * Math.min(cands.length, 8))];
-        return send(res, 200, { pick: toCard(r, 220), because: seed.title });
-      } catch (e) {
-        console.error("pick:", e.message);
+      const st = await roomState(s, code, "");
+      let seeds = st.matches.map(byId).filter(Boolean);
+      if (!seeds.length) {
+        const liked = new Set();
+        for (const sw of Object.values(st.swipes)) for (const [id, v] of Object.entries(sw)) if (v === "r") liked.add(id);
+        seeds = [...liked].map(byId).filter(Boolean);
       }
+      if (!seeds.length) seeds = deck.slice();
+
+      for (const seed of shuffle(seeds).slice(0, 3)) {
+        try {
+          const data = await tmdb(key, `/movie/${seed.id}/recommendations`, { language: langOf(url.searchParams.get("lang")) });
+          const cands = (data.results || []).filter(
+            (r) => r.poster_path && !inDeck.has(String(r.id)) && !shown.has(String(r.id))
+          );
+          if (!cands.length) continue;
+          item = { pick: toCard(cands[Math.floor(Math.random() * Math.min(cands.length, 8))], 220), because: seed.title };
+          break;
+        } catch (e) {
+          console.error("pick:", e.message);
+        }
+      }
+      if (!item) return send(res, 404, { error: "No new pick found. Try again." });
+      // two phones can ask at the same moment: whoever writes first wins, the other reads that one back
+      if (await s.putPick(code, want, item)) await s.setPickN(code, want);
+      else item = await s.getPick(code, want);
     }
-    return send(res, 404, { error: "No new pick found. Try again." });
+    return send(res, 200, { pick: item.pick, because: item.because, n: want });
   }
 
   // GET /match/:room — room info

@@ -346,7 +346,7 @@ function pollNow() { if (!polling) return; clearTimeout(pollTimer); loop(); }
 function leave(msg) { stopPoll(); stopNet(); clearSession(); roomCode = playerId = ""; deck = []; matched = []; resetVotes(); if (msg) alert(msg); show("homeScreen"); }
 
 /* Live link to the other phone (see net.js). Optional: if it never connects, polling does the job. */
-function resetVotes() { myVotes = {}; partnerVotes = {}; partnerCount = 0; serverPartnerSwipes = 0; }
+function resetVotes() { myVotes = {}; partnerVotes = {}; partnerCount = 0; serverPartnerSwipes = 0; pickN = 0; }
 function startNet() {
   stopNet();
   if (!roomCode || !pk || !window.MMNet) return;
@@ -384,6 +384,7 @@ function onState(d) {
   }
   const have = new Set(matched.map((m) => String(m.id)));
   (d.matches || []).filter((id) => !have.has(String(id))).map(byId).filter(Boolean).forEach((m, i) => addMatch(m, i * 1400));   // stagger only the new ones
+  if (!$("pickScreen").hidden && !pickBusy && d.pickN > pickN) showPick(d.pickN);   // the other player asked for another pick
   partnerHere = d.playerCount >= 2; serverPartnerSwipes = d.partnerSwipes || 0;
   setPartnerStatus();
 }
@@ -496,21 +497,22 @@ async function finish() {
   try { const d = await api(`/match/${roomCode}/poll?playerId=${encodeURIComponent(playerId)}&v=${deckVer}`); if (d.matches) matched = d.matches.map(byId).filter(Boolean); } catch (_) {}
   showPick();
 }
-const shownPicks = [];
+let pickN = 0, pickBusy = false;
 function pickCardHTML(c) {
   return `<div class="t-stack reveal"><div class="card top" style="cursor:default">
     <img src="${esc(c.poster)}" alt="" draggable="false"><div class="t-shade"></div>
     <div class="t-info"><div class="t-name"><b>${esc(c.title)}</b>${c.year ? `<span>${esc(c.year)}</span>` : ""}</div>
       ${c.overview ? `<p>${esc(c.overview)}</p>` : ""}</div></div></div>`;
 }
-async function showPick() {
+async function showPick(n) {
+  pickBusy = true;
   show("pickScreen");
   $("pickCard").innerHTML = `<div class="t-stack"><div class="t-panel"><div class="spinner"></div><p>Finding something new for you…</p></div></div>`;
   $("pickWhy").textContent = "";
   $("pickMore").disabled = true;
   try {
-    const d = await api(`/match/${roomCode}/pick?exclude=${encodeURIComponent(shownPicks.join(","))}&lang=${encodeURIComponent(lang())}`);
-    shownPicks.push(String(d.pick.id));
+    const d = await api(`/match/${roomCode}/pick?lang=${encodeURIComponent(lang())}${n ? "&n=" + n : ""}`);
+    pickN = d.n;
     $("pickCard").innerHTML = pickCardHTML(d.pick);
     confetti();
     if (navigator.vibrate) navigator.vibrate([30, 40, 30]);
@@ -519,6 +521,7 @@ async function showPick() {
     $("pickCard").innerHTML = `<div class="t-stack"><div class="t-panel"><p>${esc(e.message)}</p></div></div>`;
   }
   $("pickMore").disabled = false;
+  pickBusy = false;
 }
 /* Confetti for the reveal; skipped when reduced motion is on */
 function confetti() {
@@ -533,7 +536,7 @@ function confetti() {
   document.body.appendChild(box);
   setTimeout(() => box.remove(), 3200);
 }
-$("pickMore").addEventListener("click", showPick);
+$("pickMore").addEventListener("click", async () => { await showPick(pickN + 1); sendPeer({ k: "fresh" }); });   // the other phone follows to the same pick
 $("pickResults").addEventListener("click", renderResults);
 function renderResults() {
   const n = matched.length;
