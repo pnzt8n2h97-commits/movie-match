@@ -3,5 +3,5 @@
   "version": "1.0.0",
   "private": true,
   "engines": { "node": ">=18" },
-  "optionalDependencies": { "@vercel/kv": "^3.0.0" }
+  "dependencies": { "@upstash/redis": "^1.34.0" }
 }

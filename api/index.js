@@ -1,11 +1,25 @@
 "use strict";
 
-function send(res, status, body, cache) {
+function send(res, status, body) {
   res.statusCode = status;
   res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Cache-Control", "no-store");
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  if (cache) res.setHeader("Cache-Control", cache);
   res.end(JSON.stringify(body));
+}
+
+async function readBody(req) {
+  try {
+    const raw = await new Promise((resolve, reject) => {
+      let data = "";
+      req.on("data", (c) => { data += c; });
+      req.on("end", () => resolve(data));
+      req.on("error", reject);
+    });
+    return raw ? JSON.parse(raw) : {};
+  } catch (_) {
+    return {};
+  }
 }
 
 async function tmdb(key, path, params = {}) {
@@ -27,46 +41,131 @@ function shuffle(arr) {
   }
   return arr;
 }
+
 // ─────────────────────────────────────────────
 // MATCH GAME  /match/*
 // Two-player movie compatibility game.
-// Room state stored in Vercel KV (production) or an in-memory Map (local dev).
+//
+// Storage is a small set of Redis keys per room, so two players swiping at the
+// same instant never overwrite each other (each player owns their own hash):
+//   match:CODE:deck       the deck (JSON)
+//   match:CODE:ver        deck version, bumped by /fresh
+//   match:CODE:players    hash  playerId → name
+//   match:CODE:sw:PID     hash  tmdbId → "r" | "l"
+// Matches are never stored: they are the titles both players swiped right on.
+//
+// With no Redis configured (local dev) an in-memory store with the same shape is used.
 // ─────────────────────────────────────────────
-
-// Try to load Vercel KV; fall back to an in-memory store so local dev works.
-let kv = null;
-try { kv = require("@vercel/kv"); } catch (_) {}
-
-const matchRooms = new Map(); // local-dev fallback
-
 const ROOM_TTL = 7200; // 2 hours in seconds
 
-function roomKey(code) { return `match:room:${code}`; }
+const GENRES = {
+  28: "Action", 12: "Adventure", 16: "Animation", 35: "Comedy", 80: "Crime", 99: "Documentary",
+  18: "Drama", 10751: "Family", 14: "Fantasy", 36: "History", 27: "Horror", 10402: "Music",
+  9648: "Mystery", 10749: "Romance", 878: "Sci-Fi", 10770: "TV Movie", 53: "Thriller", 10752: "War", 37: "Western",
+};
+const genreNames = (ids) => (ids || []).map((g) => GENRES[g]).filter(Boolean).slice(0, 3);
 
-async function getRoom(code) {
-  if (kv) {
-    const r = await kv.get(roomKey(code));
-    // @vercel/kv auto-parses JSON, so r is usually already an object
-    return r ? (typeof r === "string" ? JSON.parse(r) : r) : null;
-  }
-  const r = matchRooms.get(code);
-  if (!r) return null;
-  if (Date.now() > r.expiresAt) { matchRooms.delete(code); return null; }
-  return r;
+function redisStore(redis) {
+  const k = (code, part) => `match:${code}:${part}`;
+  const parse = (v) => (typeof v === "string" ? JSON.parse(v) : v);
+  return {
+    // false if the code is already taken
+    async create(code, deck) {
+      const ok = await redis.set(k(code, "deck"), JSON.stringify(deck), { ex: ROOM_TTL, nx: true });
+      if (!ok) return false;
+      await redis.set(k(code, "ver"), 1, { ex: ROOM_TTL });
+      return true;
+    },
+    async getDeck(code) {
+      const d = await redis.get(k(code, "deck"));
+      return d ? parse(d) : null;
+    },
+    async getVer(code) { return Number(await redis.get(k(code, "ver"))) || 1; },
+    async players(code) {
+      const h = await redis.hgetall(k(code, "players"));
+      const out = {};
+      for (const [id, name] of Object.entries(h || {})) out[id] = String(name);
+      return out;
+    },
+    // returns the player count after joining, or -1 if the room was already full
+    async addPlayer(code, id, name) {
+      const key = k(code, "players");
+      await redis.hset(key, { [id]: name });
+      await redis.expire(key, ROOM_TTL);
+      const n = await redis.hlen(key);
+      if (n > 2) { await redis.hdel(key, id); return -1; }
+      return n;
+    },
+    async swipe(code, id, tmdbId, vote) {
+      const key = k(code, `sw:${id}`);
+      await redis.hset(key, { [tmdbId]: vote });
+      await redis.expire(key, ROOM_TTL);
+    },
+    async swipes(code, id) {
+      const h = await redis.hgetall(k(code, `sw:${id}`));
+      const out = {};
+      for (const [t, v] of Object.entries(h || {})) out[t] = String(v);
+      return out;
+    },
+    async reset(code, deck) {
+      const ids = Object.keys(await this.players(code));
+      await redis.set(k(code, "deck"), JSON.stringify(deck), { ex: ROOM_TTL });
+      const ver = await redis.incr(k(code, "ver"));
+      await redis.expire(k(code, "ver"), ROOM_TTL);
+      if (ids.length) await redis.del(...ids.map((id) => k(code, `sw:${id}`)));
+      return ver;
+    },
+  };
 }
 
-async function setRoom(code, room) {
-  room.expiresAt = Date.now() + ROOM_TTL * 1000;
-  if (kv) {
-    await kv.set(roomKey(code), JSON.stringify(room), { ex: ROOM_TTL });
+function memoryStore() {
+  const rooms = new Map();
+  const live = (code) => {
+    const r = rooms.get(code);
+    if (!r) return null;
+    if (Date.now() > r.expiresAt) { rooms.delete(code); return null; }
+    r.expiresAt = Date.now() + ROOM_TTL * 1000;
+    return r;
+  };
+  return {
+    async create(code, deck) {
+      if (live(code)) return false;
+      rooms.set(code, { deck, ver: 1, players: {}, sw: {}, expiresAt: Date.now() + ROOM_TTL * 1000 });
+      return true;
+    },
+    async getDeck(code) { const r = live(code); return r ? r.deck : null; },
+    async getVer(code) { const r = live(code); return r ? r.ver : 1; },
+    async players(code) { const r = live(code); return r ? { ...r.players } : {}; },
+    async addPlayer(code, id, name) {
+      const r = live(code);
+      if (!r) return -1;
+      if (Object.keys(r.players).length >= 2) return -1;
+      r.players[id] = name; r.sw[id] = {};
+      return Object.keys(r.players).length;
+    },
+    async swipe(code, id, tmdbId, vote) { const r = live(code); if (r) (r.sw[id] = r.sw[id] || {})[tmdbId] = vote; },
+    async swipes(code, id) { const r = live(code); return r ? { ...(r.sw[id] || {}) } : {}; },
+    async reset(code, deck) {
+      const r = live(code);
+      r.deck = deck; r.ver += 1;
+      for (const id of Object.keys(r.players)) r.sw[id] = {};
+      return r.ver;
+    },
+  };
+}
+
+let store = null;
+function getStore() {
+  if (store) return store;
+  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (url && token) {
+    const { Redis } = require("@upstash/redis");
+    store = redisStore(new Redis({ url, token }));
   } else {
-    matchRooms.set(code, room);
-    // Prune old rooms occasionally
-    if (matchRooms.size > 500) {
-      const now = Date.now();
-      for (const [k, v] of matchRooms) if (now > v.expiresAt) matchRooms.delete(k);
-    }
+    store = memoryStore();
   }
+  return store;
 }
 
 function genCode() {
@@ -76,18 +175,25 @@ function genCode() {
   return code;
 }
 
+function newPlayerId() {
+  return "p" + require("crypto").randomBytes(9).toString("hex");
+}
+
+const toCard = (item, desc = 200) => ({
+  id: item.id,
+  title: item.title || item.name || "?",
+  year: (item.release_date || item.first_air_date || "").slice(0, 4) || null,
+  poster: `https://image.tmdb.org/t/p/w500${item.poster_path}`,
+  overview: (item.overview || "").slice(0, desc) || null,
+  genres: genreNames(item.genre_ids),
+  kind: "movie",
+});
+
 // Fetch a deck suitable for the match game.
 // Mixes current hits with older favourites (so not everyone needs to be up to date),
 // then shuffles, so every fresh deck is in a different order with different titles.
-function shuffle(arr) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-async function fetchMatchDeck(tmdbKeyArg) {
-  const key = String(tmdbKeyArg || process.env.TMDB_KEY || "").trim();
+async function fetchMatchDeck() {
+  const key = String(process.env.TMDB_KEY || "").trim();
   if (!key) return [];
   // Random result pages, so repeat games pull different titles from the same lists.
   const page = () => 1 + Math.floor(Math.random() * 3);
@@ -110,15 +216,7 @@ async function fetchMatchDeck(tmdbKeyArg) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
       if (!item.poster_path) continue;
-      items.push({
-        id: item.id,
-        title: item.title || item.name || "?",
-        year: (item.release_date || item.first_air_date || "").slice(0, 4) || null,
-        poster: `https://image.tmdb.org/t/p/w500${item.poster_path}`,
-        overview: (item.overview || "").slice(0, 200) || null,
-        genres: [],
-        kind: "movie",
-      });
+      items.push(toCard(item));
       if (items.length >= 40) break;
     }
     return shuffle(items);
@@ -128,215 +226,133 @@ async function fetchMatchDeck(tmdbKeyArg) {
   }
 }
 
-// Detect new matches between two players and return newly matched items.
-function findNewMatches(room) {
-  const [p1, p2] = Object.values(room.players);
-  if (!p1 || !p2) return [];
-  const newMatches = [];
-  for (const [id, vote] of Object.entries(p1.swipes || {})) {
-    if (vote === "r" && (p2.swipes || {})[id] === "r" && !room.matches.includes(id)) {
-      room.matches.push(id);
-      newMatches.push(id);
-    }
+// What a player needs to know about the room. Matches are the titles every player swiped right on.
+async function roomState(s, code, playerId) {
+  const players = await s.players(code);
+  const ids = Object.keys(players);
+  const swipes = Object.fromEntries(await Promise.all(ids.map(async (id) => [id, await s.swipes(code, id)])));
+  const liked = (id) => new Set(Object.entries(swipes[id] || {}).filter(([, v]) => v === "r").map(([t]) => t));
+  let matches = [];
+  if (ids.length === 2) {
+    const [a, b] = ids.map(liked);
+    matches = [...a].filter((t) => b.has(t));
   }
-  return newMatches;
+  const partner = ids.find((id) => id !== playerId);
+  return {
+    players, swipes, matches,
+    playerCount: ids.length,
+    partnerName: partner ? players[partner] : null,
+    partnerSwipes: partner ? Object.keys(swipes[partner] || {}).length : 0,
+    mySwiped: players[playerId] ? Object.keys(swipes[playerId] || {}) : [],
+  };
 }
 
 // Handle all /match/* routes. Called from the main handler below.
 async function handleMatch(req, res, pathname) {
   const method = req.method || "GET";
+  const s = getStore();
+  const route = pathname.match(/^\/match\/([A-Z0-9]{6})(?:\/(join|swipe|poll|fresh|pick))?$/i);
+  const code = route ? route[1].toUpperCase() : "";
+  const action = route ? route[2] || "" : "";
 
   // POST /match/new — create a room
   if (method === "POST" && pathname === "/match/new") {
-    let body = {};
-    try {
-      const raw = await new Promise((resolve, reject) => {
-        let data = "";
-        req.on("data", (c) => { data += c; });
-        req.on("end", () => resolve(data));
-        req.on("error", reject);
-      });
-      if (raw) body = JSON.parse(raw);
-    } catch (_) {}
-
-    // Unique code (retry if collision)
-    let code = genCode();
-    for (let i = 0; i < 5; i++) {
-      if (!(await getRoom(code))) break;
-      code = genCode();
+    const deck = await fetchMatchDeck();
+    if (!deck.length) return send(res, 502, { error: "This site has no movie deck set up yet (TMDB key missing or rejected)." });
+    let made = "";
+    for (let i = 0; i < 8 && !made; i++) {
+      const c = genCode();
+      if (await s.create(c, deck)) made = c;
     }
-
-    const deck = await fetchMatchDeck(body.tmdbKey);
-    const room = {
-      code,
-      deck,
-      deckVersion: 1,   // bumped by /fresh so both players pick up the new deck
-      players: {},      // playerId → { name, swipes: { tmdbId: "r"|"l" } }
-      matches: [],      // tmdbIds both swiped right
-      createdAt: Date.now(),
-      expiresAt: 0,     // set by setRoom
-    };
-    await setRoom(code, room);
-    return send(res, 200, { code, deckSize: deck.length });
+    if (!made) return send(res, 503, { error: "Couldn't make a room. Try again." });
+    return send(res, 200, { code: made, deckSize: deck.length });
   }
 
+  if (!route) return null;
+
   // POST /match/:room/fresh — new shuffled deck, clears swipes and matches for both players
-  const freshMatch = pathname.match(/^\/match\/([A-Z0-9]{6})\/fresh$/i);
-  if (method === "POST" && freshMatch) {
-    const code = freshMatch[1].toUpperCase();
-    const room = await getRoom(code);
-    if (!room) return send(res, 404, { error: "Room not found or expired" });
-    const deck = await fetchMatchDeck(process.env.TMDB_KEY);
+  if (method === "POST" && action === "fresh") {
+    if (!(await s.getDeck(code))) return send(res, 404, { error: "Room not found or expired" });
+    const deck = await fetchMatchDeck();
     if (!deck.length) return send(res, 502, { error: "Couldn't load a new deck. Try again." });
-    room.deck = deck;
-    room.deckVersion = (room.deckVersion || 1) + 1;
-    room.matches = [];
-    for (const p of Object.values(room.players)) p.swipes = {};
-    await setRoom(code, room);
-    return send(res, 200, { deck, deckVersion: room.deckVersion });
+    const deckVersion = await s.reset(code, deck);
+    return send(res, 200, { deck, deckVersion });
   }
 
   // POST /match/:room/join
-  const joinMatch = pathname.match(/^\/match\/([A-Z0-9]{6})\/join$/i);
-  if (method === "POST" && joinMatch) {
-    const code = joinMatch[1].toUpperCase();
-    const room = await getRoom(code);
-    if (!room) return send(res, 404, { error: "Room not found or expired" });
-    if (Object.keys(room.players).length >= 2) return send(res, 409, { error: "Room is full" });
-
-    let body = {};
-    try {
-      const raw = await new Promise((resolve, reject) => {
-        let data = "";
-        req.on("data", (c) => { data += c; });
-        req.on("end", () => resolve(data));
-        req.on("error", reject);
-      });
-      if (raw) body = JSON.parse(raw);
-    } catch (_) {}
-
-    const playerId = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
-    room.players[playerId] = { name: String(body.name || "Player").slice(0, 30), swipes: {} };
-    await setRoom(code, room);
-    return send(res, 200, { playerId, deck: room.deck, deckVersion: room.deckVersion || 1, playerCount: Object.keys(room.players).length });
+  if (method === "POST" && action === "join") {
+    const deck = await s.getDeck(code);
+    if (!deck) return send(res, 404, { error: "Room not found or expired" });
+    const body = await readBody(req);
+    const playerId = newPlayerId();
+    const count = await s.addPlayer(code, playerId, String(body.name || "Player").slice(0, 30));
+    if (count < 0) return send(res, 409, { error: "Room is full" });
+    const state = await roomState(s, code, playerId);
+    return send(res, 200, { playerId, deck, deckVersion: await s.getVer(code), playerCount: count, partnerName: state.partnerName });
   }
 
   // POST /match/:room/swipe
-  const swipeMatch = pathname.match(/^\/match\/([A-Z0-9]{6})\/swipe$/i);
-  if (method === "POST" && swipeMatch) {
-    const code = swipeMatch[1].toUpperCase();
-    const room = await getRoom(code);
-    if (!room) return send(res, 404, { error: "Room not found" });
-
-    let body = {};
-    try {
-      const raw = await new Promise((resolve, reject) => {
-        let data = "";
-        req.on("data", (c) => { data += c; });
-        req.on("end", () => resolve(data));
-        req.on("error", reject);
-      });
-      if (raw) body = JSON.parse(raw);
-    } catch (_) {}
-
-    const { playerId, tmdbId, vote } = body; // vote: "r" or "l"
+  if (method === "POST" && action === "swipe") {
+    if (!(await s.getDeck(code))) return send(res, 404, { error: "Room not found" });
+    const { playerId, tmdbId, vote } = await readBody(req); // vote: "r" or "l"
     if (!playerId || !tmdbId || !["r", "l"].includes(vote)) {
       return send(res, 400, { error: "Need playerId, tmdbId, vote (r|l)" });
     }
-    if (!room.players[playerId]) return send(res, 403, { error: "Unknown player" });
+    const players = await s.players(code);
+    if (!players[playerId]) return send(res, 403, { error: "Unknown player" });
 
-    room.players[playerId].swipes[String(tmdbId)] = vote;
-    const newMatches = findNewMatches(room);
-    await setRoom(code, room);
-
-    const matchedItems = newMatches.map((id) => room.deck.find((d) => String(d.id) === id)).filter(Boolean);
-    return send(res, 200, { ok: true, newMatches: matchedItems, totalMatches: room.matches.length });
+    await s.swipe(code, playerId, String(tmdbId), vote);
+    // Written first, then read back: if the partner swiped right at the same moment, one of the two of you sees the match.
+    let matched = false;
+    if (vote === "r") {
+      const partner = Object.keys(players).find((id) => id !== playerId);
+      if (partner) matched = (await s.swipes(code, partner))[String(tmdbId)] === "r";
+    }
+    return send(res, 200, { ok: true, matched });
   }
 
-  // GET /match/:room/poll — long-poll for state updates
-  const pollMatch = pathname.match(/^\/match\/([A-Z0-9]{6})\/poll$/i);
-  if (method === "GET" && pollMatch) {
-    const code = pollMatch[1].toUpperCase();
+  // GET /match/:room/poll — current room state; the deck is sent only when the caller's version is stale
+  if (method === "GET" && action === "poll") {
     const url = new URL(req.url, "http://localhost");
-    const since = parseInt(url.searchParams.get("since") || "0", 10);
     const playerId = url.searchParams.get("playerId") || "";
-
-    const POLL_TIMEOUT = 25000; // 25 s long poll
-    const POLL_INTERVAL = 500;
-    const deadline = Date.now() + POLL_TIMEOUT;
-
-    const check = async () => {
-      const room = await getRoom(code);
-      if (!room) return { error: "Room not found", done: true };
-
-      const playerCount = Object.keys(room.players).length;
-      const mySwipes = room.players[playerId] ? Object.keys(room.players[playerId].swipes).length : 0;
-      const matchedItems = room.matches.map((id) => room.deck.find((d) => String(d.id) === id)).filter(Boolean);
-      const payload = {
-        playerCount,
-        mySwipes,
-        matches: matchedItems,
-        totalMatches: room.matches.length,
-        deckVersion: room.deckVersion || 1,
-        ts: Date.now(),
-      };
-      // Send the deck only when the caller doesn't have the current one (after a fresh deck).
-      if (String(url.searchParams.get("v") || "") !== String(payload.deckVersion)) payload.deck = room.deck;
-
-      // Return immediately if something changed since the caller's last ts
-      if (payload.totalMatches > 0 || playerCount >= 2 || payload.ts - since > POLL_TIMEOUT) {
-        return { ...payload, done: false };
-      }
-      return null; // keep waiting
+    const deck = await s.getDeck(code);
+    if (!deck) return send(res, 404, { error: "Room not found" });
+    const deckVersion = await s.getVer(code);
+    const st = await roomState(s, code, playerId);
+    const out = {
+      playerCount: st.playerCount,
+      partnerName: st.partnerName,
+      partnerSwipes: st.partnerSwipes,
+      mySwiped: st.mySwiped,
+      matches: st.matches,
+      deckVersion,
+      known: Boolean(st.players[playerId]),
+      ts: Date.now(),
     };
-
-    // Poll loop
-    const poll = () => new Promise((resolve) => {
-      const tick = async () => {
-        const result = await check();
-        if (result) return resolve(result);
-        if (Date.now() >= deadline) {
-          const room = await getRoom(code);
-          if (!room) return resolve({ error: "Room not found" });
-          const playerCount = Object.keys(room.players).length;
-          const matchedItems = room.matches.map((id) => room.deck.find((d) => String(d.id) === id)).filter(Boolean);
-          const deckVersion = room.deckVersion || 1;
-          const out = { playerCount, mySwipes: 0, matches: matchedItems, totalMatches: room.matches.length, deckVersion, ts: Date.now() };
-          if (String(url.searchParams.get("v") || "") !== String(deckVersion)) out.deck = room.deck;
-          return resolve(out);
-        }
-        setTimeout(tick, POLL_INTERVAL);
-      };
-      tick();
-    });
-
-    const result = await poll();
-    return send(res, "error" in result && result.error === "Room not found" ? 404 : 200, result);
+    if (String(url.searchParams.get("v") || "") !== String(deckVersion)) out.deck = deck;
+    return send(res, 200, out);
   }
 
   // GET /match/:room/pick — one title that is NOT in the deck, recommended from what the pair liked.
   // Seeds: titles both said yes to; else titles anyone in the room liked; else any deck title.
-  const pickMatch = pathname.match(/^\/match\/([A-Z0-9]{6})\/pick$/i);
-  if (method === "GET" && pickMatch) {
-    const code = pickMatch[1].toUpperCase();
-    const room = await getRoom(code);
-    if (!room) return send(res, 404, { error: "Room not found or expired" });
+  if (method === "GET" && action === "pick") {
+    const deck = await s.getDeck(code);
+    if (!deck) return send(res, 404, { error: "Room not found or expired" });
     const key = String(process.env.TMDB_KEY || "").trim();
     if (!key) return send(res, 502, { error: "Recommendations need the site's TMDB key." });
     const url = new URL(req.url, "http://localhost");
     const shown = new Set((url.searchParams.get("exclude") || "").split(",").filter(Boolean));
-    const inDeck = new Set(room.deck.map((d) => String(d.id)));
-    const byId = (id) => room.deck.find((d) => String(d.id) === String(id));
+    const inDeck = new Set(deck.map((d) => String(d.id)));
+    const byId = (id) => deck.find((d) => String(d.id) === String(id));
 
-    let seeds = room.matches.map(byId).filter(Boolean);
+    const st = await roomState(s, code, "");
+    let seeds = st.matches.map(byId).filter(Boolean);
     if (!seeds.length) {
       const liked = new Set();
-      for (const p of Object.values(room.players)) {
-        for (const [id, v] of Object.entries(p.swipes || {})) if (v === "r") liked.add(id);
-      }
+      for (const sw of Object.values(st.swipes)) for (const [id, v] of Object.entries(sw)) if (v === "r") liked.add(id);
       seeds = [...liked].map(byId).filter(Boolean);
     }
-    if (!seeds.length) seeds = room.deck.slice();
+    if (!seeds.length) seeds = deck.slice();
 
     for (const seed of shuffle(seeds).slice(0, 3)) {
       try {
@@ -346,18 +362,7 @@ async function handleMatch(req, res, pathname) {
         );
         if (!cands.length) continue;
         const r = cands[Math.floor(Math.random() * Math.min(cands.length, 8))];
-        return send(res, 200, {
-          pick: {
-            id: r.id,
-            title: r.title || r.name || "?",
-            year: (r.release_date || "").slice(0, 4) || null,
-            poster: `https://image.tmdb.org/t/p/w500${r.poster_path}`,
-            overview: (r.overview || "").slice(0, 220) || null,
-            genres: [],
-            kind: "movie",
-          },
-          because: seed.title,
-        });
+        return send(res, 200, { pick: toCard(r, 220), because: seed.title });
       } catch (e) {
         console.error("pick:", e.message);
       }
@@ -365,18 +370,12 @@ async function handleMatch(req, res, pathname) {
     return send(res, 404, { error: "No new pick found. Try again." });
   }
 
-  // GET /match/:room — room info (for QR / waiting screen)
-  const infoMatch = pathname.match(/^\/match\/([A-Z0-9]{6})$/i);
-  if (method === "GET" && infoMatch) {
-    const code = infoMatch[1].toUpperCase();
-    const room = await getRoom(code);
-    if (!room) return send(res, 404, { error: "Room not found or expired" });
-    return send(res, 200, {
-      code,
-      playerCount: Object.keys(room.players).length,
-      deckSize: room.deck.length,
-      totalMatches: room.matches.length,
-    });
+  // GET /match/:room — room info
+  if (method === "GET" && !action) {
+    const deck = await s.getDeck(code);
+    if (!deck) return send(res, 404, { error: "Room not found or expired" });
+    const st = await roomState(s, code, "");
+    return send(res, 200, { code, playerCount: st.playerCount, deckSize: deck.length, totalMatches: st.matches.length });
   }
 
   return null; // not a match route
@@ -387,8 +386,13 @@ async function handleMatch(req, res, pathname) {
 module.exports = async (req, res) => {
   const pathname = (new URL(req.url, "http://localhost")).pathname.replace(/\/+$/, "") || "/";
   if (pathname.startsWith("/match")) {
-    const result = await handleMatch(req, res, pathname);
-    if (result !== null) return;
+    try {
+      const result = await handleMatch(req, res, pathname);
+      if (result !== null) return;
+    } catch (e) {
+      console.error("match:", e);
+      return send(res, 500, { error: "Something went wrong. Try again." });
+    }
   }
   return send(res, 404, { error: "Not found" });
 };
