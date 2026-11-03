@@ -129,7 +129,11 @@
   .pick-tag.fy-match { font-size:clamp(1.9rem, 9vw, 2.5rem); line-height:1.2; margin:0; transform:rotate(-4deg); }
   /* Pick card: sized so the card, caption and buttons all fit on one phone screen, and never wider than it */
   #pickCard { width:100%; display:grid; justify-items:center; }
-  #pickScreen .t-stack { --h:clamp(280px, calc(100dvh - 400px), 600px); height:var(--h); width:min(100%, calc(var(--h) * 2 / 3)); }
+  #pickScreen .t-stack { --h:clamp(260px, calc(100dvh - 500px), 600px); height:var(--h); width:min(100%, calc(var(--h) * 2 / 3)); }
+  .pair { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .pair .pill { padding-left:8px; padding-right:8px; font-size:.92rem; }
+  #pickAgain { min-height:46px; }
+  #shBody > * + * { margin-top:14px; }
   .spinner { width:34px; height:34px; border-radius:50%; border:4px solid rgba(0,0,0,.1); border-top-color:#fd267a; }
   @media (prefers-reduced-motion:no-preference) { .spinner { animation:spin .8s linear infinite; } @keyframes spin { to { transform:rotate(360deg); } } }
   .confetti { position:fixed; inset:0; z-index:190; pointer-events:none; overflow:hidden; }
@@ -147,6 +151,28 @@
     @keyframes tagIn { from { opacity:0; transform:translateY(-8px) rotate(-4deg); } to { opacity:1; transform:rotate(-4deg); } }
     @keyframes fall { 0% { opacity:1; transform:translate(0,0) rotate(0); } 100% { opacity:0; transform:translate(var(--x), 100vh) rotate(720deg); } }
   }
+  /* Title sheet: where to watch, IMDb, Stremio */
+  .sheet { position:fixed; inset:0; z-index:300; display:flex; align-items:flex-end; justify-content:center; }
+  .sheet-back { position:absolute; inset:0; background:rgba(24,16,32,.6); }
+  .sheet-panel { position:relative; width:100%; max-width:520px; max-height:88dvh; overflow:auto; background:#fff; border-radius:22px 22px 0 0; padding:18px 16px max(20px, env(safe-area-inset-bottom, 0px)); display:grid; gap:14px; box-shadow:0 -10px 40px rgba(0,0,0,.25); }
+  @media (prefers-reduced-motion:no-preference) { .sheet-panel { animation:sheetUp .25s ease-out; } @keyframes sheetUp { from { transform:translateY(40px); opacity:0; } } }
+  .sheet-x { position:absolute; top:10px; right:12px; width:38px; height:38px; border-radius:50%; border:0; background:#f1f2f4; font:inherit; font-size:1.4rem; line-height:1; cursor:pointer; color:var(--text); }
+  .sh-head { display:flex; gap:12px; align-items:center; padding-right:40px; }
+  .sh-head img { width:62px; aspect-ratio:2/3; object-fit:cover; border-radius:10px; background:#1b1b22; flex:none; }
+  .sh-head b { display:block; font-size:1.15rem; line-height:1.25; overflow-wrap:anywhere; }
+  .sh-head span { color:var(--muted); font-size:.88rem; }
+  .sh-where h3 { margin:0 0 6px; font-size:.74rem; font-weight:600; text-transform:uppercase; letter-spacing:.09em; color:var(--muted); }
+  .sh-chips { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
+  .sh-chip { display:inline-flex; align-items:center; gap:7px; padding:5px 12px 5px 5px; border-radius:999px; background:var(--card); font-size:.84rem; font-weight:600; }
+  .sh-chip img { width:26px; height:26px; border-radius:7px; object-fit:cover; }
+  .sh-chip.nologo { padding-left:12px; }
+  .sh-note { margin:0; color:var(--muted); font-size:.86rem; }
+  .sh-links { display:grid; gap:10px; }
+  .sh-links a { text-decoration:none; text-align:center; }
+  .sh-links a.pill { display:flex; align-items:center; justify-content:center; }
+  .sh-credit { margin:0; text-align:center; color:var(--muted); font-size:.72rem; }
+  .rcard { border:0; padding:0; font:inherit; text-align:left; cursor:pointer; }
+  #pickCard .card { cursor:pointer !important; }
 </style>
 </head>
 <body>
@@ -227,11 +253,23 @@
     <p class="lede" id="pickWhy" style="font-size:.88rem"></p>
     <div class="row2">
       <button class="pill grad" id="pickMore" type="button">Another pick</button>
-      <button class="pill ghost" id="pickResults" type="button">See our matches</button>
+      <div class="pair">
+        <button class="pill ghost" id="pickWatch" type="button">Where to watch</button>
+        <button class="pill ghost" id="pickResults" type="button">Our matches</button>
+      </div>
+      <button class="pill ghost" id="pickAgain" type="button">Play again (new deck)</button>
     </div>
   </section>
 </div>
 
+<!-- TITLE SHEET -->
+<div class="sheet" id="titleSheet" role="dialog" aria-modal="true" aria-labelledby="shTitle" hidden>
+  <div class="sheet-back" data-close></div>
+  <div class="sheet-panel">
+    <button class="sheet-x" type="button" data-close aria-label="Close">&times;</button>
+    <div id="shBody"></div>
+  </div>
+</div>
 <script src="/vendor/qrcode.js"></script>
 <script src="/net.js"></script>
 <script>
@@ -409,6 +447,7 @@ async function freshDeck(btn) {
 }
 $("freshBtn").addEventListener("click", () => freshDeck($("freshBtn")));
 $("freshResBtn").addEventListener("click", () => freshDeck($("freshResBtn")));
+$("pickAgain").addEventListener("click", () => freshDeck($("pickAgain")));
 
 /* Swiping */
 function startSwiping() {
@@ -497,7 +536,7 @@ async function finish() {
   try { const d = await api(`/match/${roomCode}/poll?playerId=${encodeURIComponent(playerId)}&v=${deckVer}`); if (d.matches) matched = d.matches.map(byId).filter(Boolean); } catch (_) {}
   showPick();
 }
-let pickN = 0, pickBusy = false;
+let pickN = 0, pickBusy = false, curPick = null;
 function pickCardHTML(c) {
   return `<div class="t-stack reveal"><div class="card top" style="cursor:default">
     <img src="${esc(c.poster)}" alt="" draggable="false"><div class="t-shade"></div>
@@ -512,7 +551,7 @@ async function showPick(n) {
   $("pickMore").disabled = true;
   try {
     const d = await api(`/match/${roomCode}/pick?lang=${encodeURIComponent(lang())}${n ? "&n=" + n : ""}`);
-    pickN = d.n;
+    pickN = d.n; curPick = d.pick;
     $("pickCard").innerHTML = pickCardHTML(d.pick);
     confetti();
     if (navigator.vibrate) navigator.vibrate([30, 40, 30]);
@@ -543,7 +582,7 @@ function renderResults() {
   $("resTitle").textContent = n ? "It's a match!" : "No match yet";
   $("resSub").textContent = n ? `You both said yes to ${n} ${n === 1 ? "movie" : "movies"}.` : "";
   $("resNone").hidden = n > 0;
-  $("resGrid").innerHTML = matched.map((m) => `<div class="rcard"><img src="${esc(m.poster)}" alt="" loading="lazy"><div>${esc(m.title)}${m.year ? `<small>${esc(m.year)}</small>` : ""}</div></div>`).join("");
+  $("resGrid").innerHTML = matched.map((m) => `<button type="button" class="rcard" data-id="${esc(m.id)}" aria-label="${esc(m.title)}: where to watch"><img src="${esc(m.poster)}" alt="" loading="lazy"><div>${esc(m.title)}${m.year ? `<small>${esc(m.year)}</small>` : ""}</div></button>`).join("");
   show("resultsScreen");
 }
 $("againBtn").addEventListener("click", () => leave());
@@ -551,6 +590,45 @@ $("shareBtn").addEventListener("click", async () => {
   const text = matched.length ? `We matched on ${matched.map((m) => m.title).join(", ")}! ${location.origin}/match` : `Swipe movies with a friend: ${location.origin}/match`;
   try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); $("shareBtn").textContent = "Copied"; } } catch (_) {}
 });
+
+/* Tap a title: where to watch it in your country, IMDb, Stremio */
+function regionOf() {
+  const l = navigator.language || "en-US", m = l.match(/[-_]([A-Za-z]{2})$/);
+  if (m) return m[1].toUpperCase();
+  const bare = { en: "US", de: "DE", fr: "FR", es: "ES", it: "IT", pt: "PT", nl: "NL", sv: "SE", da: "DK", nb: "NO", fi: "FI", pl: "PL", tr: "TR", ja: "JP", ko: "KR", ru: "RU", el: "GR", cs: "CZ", hu: "HU", ro: "RO" };
+  return bare[l.slice(0, 2).toLowerCase()] || "US";
+}
+let sheetFrom = null;
+function closeSheet() { $("titleSheet").hidden = true; if (sheetFrom) { try { sheetFrom.focus(); } catch (_) {} sheetFrom = null; } }
+const chips = (label, list) => list && list.length ? `<h3>${label}</h3><div class="sh-chips">${list.map((p) => `<span class="sh-chip${p.logo ? "" : " nologo"}">${p.logo ? `<img src="${esc(p.logo)}" alt="" loading="lazy">` : ""}${esc(p.name)}</span>`).join("")}</div>` : "";
+async function openTitle(c, from) {
+  if (!c) return;
+  sheetFrom = from || null;
+  const region = regionOf(), tmdbUrl = `https://www.themoviedb.org/movie/${encodeURIComponent(c.id)}`;
+  const head = `<div class="sh-head"><img src="${esc(c.poster)}" alt=""><div><b id="shTitle">${esc(c.title)}</b><span>${c.year ? esc(c.year) + " · " : ""}Availability in ${esc(region)}</span></div></div>`;
+  const fallbackLinks = `<div class="sh-links"><a class="pill ghost" href="https://www.imdb.com/find/?q=${encodeURIComponent(c.title)}" target="_blank" rel="noopener noreferrer">Search on IMDb</a><a class="pill ghost" href="${tmdbUrl}" target="_blank" rel="noopener noreferrer">More info (TMDB)</a></div>`;
+  $("shBody").innerHTML = head + `<p class="sh-note" aria-live="polite">Checking where to watch…</p>`;
+  $("titleSheet").hidden = false; $("titleSheet").querySelector(".sheet-x").focus();
+  try {
+    const d = await api(`/match/${roomCode}/title?id=${encodeURIComponent(c.id)}&region=${region}`);
+    if ($("titleSheet").hidden) return;
+    const any = [d.stream, d.free, d.rent, d.buy].some((l) => l && l.length);
+    const where = any ? chips("Stream", d.stream) + chips("Free", d.free) + chips("Rent", d.rent) + chips("Buy", d.buy) : `<p class="sh-note">Not listed on any service in ${esc(region)} right now.</p>`;
+    const links = [
+      d.link ? `<a class="pill grad" href="${esc(d.link)}" target="_blank" rel="noopener noreferrer">Where to watch</a>` : "",
+      d.imdb ? `<a class="pill ghost" href="https://www.imdb.com/title/${esc(d.imdb)}/" target="_blank" rel="noopener noreferrer">Open on IMDb</a>` : `<a class="pill ghost" href="https://www.imdb.com/find/?q=${encodeURIComponent(c.title)}" target="_blank" rel="noopener noreferrer">Search on IMDb</a>`,
+      d.imdb ? `<a class="pill ghost" href="stremio:///detail/movie/${esc(d.imdb)}">Open in Stremio</a>` : "",
+    ].join("");
+    $("shBody").innerHTML = head + `<div class="sh-where">${where}</div><div class="sh-links">${links}</div><p class="sh-credit">Streaming data from JustWatch, via TMDB</p>`;
+  } catch (_) {
+    if (!$("titleSheet").hidden) $("shBody").innerHTML = head + `<p class="sh-note">Couldn't check streaming right now.</p>` + fallbackLinks;
+  }
+}
+$("titleSheet").addEventListener("click", (e) => { if (e.target.closest("[data-close]")) closeSheet(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("titleSheet").hidden) closeSheet(); });
+$("resGrid").addEventListener("click", (e) => { const b = e.target.closest(".rcard"); if (b) openTitle(matched.find((m) => String(m.id) === b.dataset.id), b); });
+$("pickCard").addEventListener("click", (e) => { if (e.target.closest(".card")) openTitle(curPick, $("pickWatch")); });
+$("pickWatch").addEventListener("click", () => openTitle(curPick, $("pickWatch")));
 
 /* Invite link: /match?join=CODE */
 (() => { const c = (new URLSearchParams(location.search).get("join") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);

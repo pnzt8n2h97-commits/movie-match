@@ -274,7 +274,7 @@ async function roomState(s, code, playerId) {
 async function handleMatch(req, res, pathname) {
   const method = req.method || "GET";
   const s = getStore();
-  const route = pathname.match(/^\/match\/([A-Z0-9]{6})(?:\/(join|swipe|poll|fresh|pick))?$/i);
+  const route = pathname.match(/^\/match\/([A-Z0-9]{6})(?:\/(join|swipe|poll|fresh|pick|title))?$/i);
   const code = route ? route[1].toUpperCase() : "";
   const action = route ? route[2] || "" : "";
 
@@ -405,6 +405,30 @@ async function handleMatch(req, res, pathname) {
       else item = await s.getPick(code, want);
     }
     return send(res, 200, { pick: item.pick, because: item.because, n: want });
+  }
+
+  // GET /match/:room/title?id=TMDB_ID&region=XX — where to watch one title (streaming/rent/buy in the player's country) plus its IMDb id.
+  // Availability data comes from TMDB's watch-provider feed, which is supplied by JustWatch.
+  if (method === "GET" && action === "title") {
+    if (!(await s.getDeck(code))) return send(res, 404, { error: "Room not found or expired" });
+    const key = String(process.env.TMDB_KEY || "").trim();
+    if (!key) return send(res, 502, { error: "Needs the site's TMDB key." });
+    const url = new URL(req.url, "http://localhost");
+    const id = String(url.searchParams.get("id") || "");
+    if (!/^\d{1,9}$/.test(id)) return send(res, 400, { error: "Need a title id" });
+    const region = /^[A-Z]{2}$/.test(url.searchParams.get("region") || "") ? url.searchParams.get("region") : "US";
+    try {
+      const d = await tmdb(key, `/movie/${id}`, { append_to_response: "watch/providers" });
+      const wp = (((d["watch/providers"] || {}).results) || {})[region] || {};
+      const names = (list) => (list || []).map((p) => ({ name: p.provider_name, logo: p.logo_path ? `https://image.tmdb.org/t/p/w92${p.logo_path}` : null }));
+      return send(res, 200, {
+        id: d.id, title: d.title, imdb: /^tt\d+$/.test(d.imdb_id || "") ? d.imdb_id : null, region,
+        link: wp.link || null, stream: names(wp.flatrate), free: names([...(wp.free || []), ...(wp.ads || [])]), rent: names(wp.rent), buy: names(wp.buy),
+      });
+    } catch (e) {
+      console.error("title:", e.message);
+      return send(res, 502, { error: "Couldn't look that up. Try again." });
+    }
   }
 
   // GET /match/:room — room info
